@@ -19,10 +19,9 @@ pub async fn run_alert_checker(bot: Bot, state: Arc<BotState>) {
         tokio::time::sleep(Duration::from_secs(10)).await;
         tick_count = tick_count.wrapping_add(1);
 
-        // Every 3 minutes (18 * 10s = 180s), refresh dynamic market list from indexer
+        // Every 3 minutes (18 * 10s = 180s), refresh dynamic market list from both indexers
         if tick_count % 18 == 0 {
-            let refreshed = state.trading.get_markets().await;
-            tracing::debug!(count = refreshed.len(), "Background market list refreshed");
+            state.trading.preload_markets().await;
         }
 
         let active_alerts = state.alerts.get_active_alerts().await;
@@ -30,18 +29,28 @@ pub async fn run_alert_checker(bot: Bot, state: Arc<BotState>) {
             continue;
         }
 
-        // Cache prices for checked markets in this tick
+        // Cache prices for checked markets in this tick, keyed by network + market.
         let mut prices: HashMap<String, f64> = HashMap::new();
 
         for alert in &active_alerts {
+            let network = alert
+                .network
+                .as_deref()
+                .and_then(crate::config::Network::parse)
+                .unwrap_or(state.config.network);
             let market_id = &alert.market_id;
-            if !prices.contains_key(market_id) {
-                if let Ok(price) = state.trading.get_market_mark_price(market_id).await {
-                    prices.insert(market_id.clone(), price);
+            let price_key = format!("{}:{market_id}", network.as_str());
+            if !prices.contains_key(&price_key) {
+                if let Ok(price) = state
+                    .client(network)
+                    .get_market_mark_price(market_id)
+                    .await
+                {
+                    prices.insert(price_key.clone(), price);
                 }
             }
 
-            let current_price = match prices.get(market_id) {
+            let current_price = match prices.get(&price_key) {
                 Some(&p) => p,
                 None => continue,
             };
@@ -85,10 +94,12 @@ pub async fn run_alert_checker(bot: Bot, state: Arc<BotState>) {
                 let arrow = if alert.trigger_above { "🔺" } else { "🔻" };
                 let msg = format!(
                     "🔔 *PRICE ALERT TRIGGERED!* {arrow}\n\n\
+                     • Network: *{}*\n\
                      • Market: *{}*\n\
                      • Target Price: *${:.2}*\n\
                      • Current Price: *${:.2}*\n\n\
                      Take action below:",
+                    network.badge(),
                     alert.symbol,
                     alert.target_price,
                     current_price

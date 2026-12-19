@@ -57,16 +57,16 @@ async fn run_bot() -> anyhow::Result<()> {
         "Configuration loaded"
     );
 
-    // Build the Real.xyz signing client once; share it across all handlers
-    let trading_client = trading::TradingClient::new(&cfg)
+    // Build signing clients for both Mainnet and Testnet; share them across all handlers
+    let trading_hub = trading::TradingHub::new(&cfg)
         .await
-        .context("failed to initialise trading client")?;
+        .context("failed to initialise trading clients")?;
 
-    info!("Trading client connected");
+    info!("Trading clients connected for mainnet and testnet");
 
-    // Preload dynamic markets from Real.xyz indexer on startup
-    let initial_markets = trading_client.get_markets().await;
-    info!(count = initial_markets.len(), "Preloaded live markets from indexer");
+    // Preload dynamic markets from both indexers. A transient failure on either
+    // network must not abort startup; each client falls back to cached/static markets.
+    trading_hub.preload_markets().await;
 
     // Optional health check server for cloud container hosts (Hugging Face Spaces, Render, etc.)
     let port = std::env::var("PORT").unwrap_or_else(|_| "7860".to_string());
@@ -84,5 +84,5 @@ async fn run_bot() -> anyhow::Result<()> {
     });
 
     // Start the Telegram bot (blocks until shutdown)
-    bot::run(cfg, trading_client).await
+    bot::run(cfg, trading_hub).await
 }

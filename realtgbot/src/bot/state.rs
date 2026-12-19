@@ -3,7 +3,12 @@
 use std::{collections::HashMap, sync::Arc};
 use teloxide::types::ChatId;
 use tokio::sync::RwLock;
-use crate::{alerts::AlertStore, config::Config, trading::TradingClient, users::UserStore};
+use crate::{
+    alerts::AlertStore,
+    config::{Config, Network},
+    trading::{TradingClient, TradingHub},
+    users::{NetworkAccount, NetworkPrefStore, StoredUser, UserStore},
+};
 
 pub const BTC_MARKET: &str = "0x03d9f492be9ec3289c0ecbd5b60e9df3c8c74bb5fd51f697a2b85f065f51a9d5";
 pub const ETH_MARKET: &str = "0xc677aafef3f33649973c8d86acb0f929f54fe1a6168b200399b9465d9e0fd00c";
@@ -43,27 +48,39 @@ pub struct PendingTrade {
     pub step: TradeStep,
 }
 
+/// Account IDs for the network a user currently has selected.
+#[derive(Debug, Clone)]
+pub struct ActiveAccount {
+    pub network: Network,
+    pub account_id: String,
+    pub indexer_account_id: Option<String>,
+    pub trading_account_object_id: Option<String>,
+}
+
 /// State shared across all Telegram handlers.
 pub struct BotState {
     pub config: Config,
-    pub trading: TradingClient,
+    pub trading: TradingHub,
     pub users: Arc<UserStore>,
     pub alerts: Arc<AlertStore>,
+    pub network_prefs: Arc<NetworkPrefStore>,
     sessions: RwLock<HashMap<ChatId, PendingTrade>>,
 }
 
 impl BotState {
     pub fn new(
         config: Config,
-        trading: TradingClient,
+        trading: TradingHub,
         users: Arc<UserStore>,
         alerts: Arc<AlertStore>,
+        network_prefs: Arc<NetworkPrefStore>,
     ) -> Self {
         Self {
             config,
             trading,
             users,
             alerts,
+            network_prefs,
             sessions: RwLock::new(HashMap::new()),
         }
     }
@@ -83,19 +100,102 @@ impl BotState {
         map.remove(&chat_id);
     }
 
+    pub fn client(&self, network: Network) -> &TradingClient {
+        self.trading.client(network)
+    }
+
+    /// Resolve the network this Telegram user currently has selected.
+    pub async fn network_for(&self, user_id: u64) -> Network {
+        if let Some(user) = self.users.get_user(user_id).await {
+            return user.selected_network_or(self.config.network);
+        }
+        self.network_prefs
+            .get(user_id)
+            .await
+            .unwrap_or(self.config.network)
+    }
+
+    pub async fn client_for_user(&self, user_id: u64) -> TradingClient {
+        let network = self.network_for(user_id).await;
+        self.client(network).clone()
+    }
+
+    pub async fn set_network_for(&self, user_id: u64, network: Network) {
+        if let Some(mut user) = self.users.get_user(user_id).await {
+            user.hydrate_legacy_accounts(self.config.network);
+            user.selected_network = Some(network.as_str().to_string());
+            let _ = self.users.save_user(user).await;
+        }
+        let _ = self.network_prefs.set(user_id, network).await;
+    }
+
+    /// Load a connected user, hydrate legacy IDs, and refresh the selected network's account.
+    pub async fn hydrated_user(&self, user_id: u64) -> Option<StoredUser> {
+        let mut user = self.users.get_user(user_id).await?;
+        user.hydrate_legacy_accounts(self.config.network);
+        let network = user.selected_network_or(self.config.network);
+        if user.account_slot(network).is_none() {
+            if let Some(lookup) = self
+                .client(network)
+                .lookup_account_by_address(&user.address)
+                .await
+            {
+                user.set_network_account(
+                    network,
+                    NetworkAccount::from_lookup(
+                        lookup.account_id,
+                        lookup.trading_account_object_id,
+                    ),
+                );
+                user.sync_legacy_fields(self.config.network);
+                let _ = self.users.save_user(user.clone()).await;
+            }
+        }
+        Some(user)
+    }
+
+    pub async fn active_account(&self, user_id: u64) -> Result<ActiveAccount, String> {
+        let network = self.network_for(user_id).await;
+        let user = match self.hydrated_user(user_id).await {
+            Some(u) => u,
+            None => {
+                return Err("Wallet is not connected.".into());
+            }
+        };
+        match user.account_slot(network) {
+            Some(slot) => Ok(ActiveAccount {
+                network,
+                account_id: slot.account_id.clone(),
+                indexer_account_id: slot
+                    .indexer_account_id
+                    .clone()
+                    .or_else(|| Some(slot.account_id.clone())),
+                trading_account_object_id: slot.trading_account_object_id.clone(),
+            }),
+            None => Err(missing_account_message(network, &user.address)),
+        }
+    }
+
     /// Resolve a market identifier dynamically: accepts short symbols like "btc", "eth", "sol", "hype",
     /// full pair names like "BTC-USDT", or explicit "0x..." IDs.
     /// Falls back to `DEFAULT_MARKET` if empty.
     pub fn resolve_market(&self, provided: &str) -> Option<String> {
+        self.resolve_market_on(self.config.network, provided)
+    }
+
+    pub fn resolve_market_on(&self, network: Network, provided: &str) -> Option<String> {
         let trimmed = provided.trim();
+        let client = self.client(network);
         if trimmed.is_empty() {
-            if let Some(ref def) = self.config.default_market {
-                return Some(def.clone());
+            if network == self.config.network {
+                if let Some(ref def) = self.config.default_market {
+                    return Some(def.clone());
+                }
             }
-            return self.trading.get_cached_markets().first().map(|m| m.market_id.clone());
+            return client.get_cached_markets().first().map(|m| m.market_id.clone());
         }
 
-        self.trading.resolve_market(trimmed)
+        client.resolve_market(trimmed)
     }
 
     /// Format a market ID into a user-friendly name (e.g. "BTC", "ETH", "SOL", "HYPE").
@@ -123,13 +223,35 @@ impl BotState {
 
     /// Summary of all currently available short market names (e.g. "btc, eth, sol, hype").
     pub fn available_markets_summary(&self) -> String {
-        let markets = self.trading.get_cached_markets();
+        self.available_markets_summary_on(self.config.network)
+    }
+
+    pub fn available_markets_summary_on(&self, network: Network) -> String {
+        let markets = self.client(network).get_cached_markets();
         markets
             .iter()
             .map(|m| m.short_name.clone())
             .collect::<Vec<_>>()
             .join(", ")
     }
+}
+
+pub fn missing_account_message(network: Network, address: &str) -> String {
+    let short = if address.len() > 14 {
+        format!("{}…{}", &address[..8], &address[address.len() - 6..])
+    } else {
+        address.to_string()
+    };
+    format!(
+        "⚠️ *No Real.xyz account on {}*\n\n\
+         Wallet `{short}` is connected, but this address does not have a trading account on *{}* yet.\n\n\
+         Create and fund an account at {}, then tap refresh or send /balance.\n\
+         Your {} account is stored separately and was not changed.",
+        network.display_name(),
+        network.display_name(),
+        network.app_url(),
+        network.other().display_name(),
+    )
 }
 
 /// Type alias for the shared state reference threaded through handlers.
