@@ -15,7 +15,10 @@ use tracing::{error, info};
 use crate::config::Network;
 use crate::error::{BotError, BotResult};
 
-/// Per-network Real.xyz account identifiers for one wallet.
+/// Per-network wallet and Real.xyz account identifiers.
+///
+/// Real.xyz issues a different IOTA wallet for Mainnet and Testnet, so each
+/// network stores its own encrypted key, address, and account IDs.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct NetworkAccount {
     /// Account ID ("id" from indexer), used for placing orders and querying positions/balance.
@@ -27,6 +30,14 @@ pub struct NetworkAccount {
     /// Indexer account ID alias (kept for backwards compatibility).
     #[serde(default)]
     pub indexer_account_id: Option<String>,
+    /// IOTA wallet address for this network.
+    #[serde(default)]
+    pub address: String,
+    /// AES-256-GCM ciphertext of this network's private key. Never plaintext.
+    #[serde(default)]
+    pub encrypted_privkey: String,
+    #[serde(default)]
+    pub connected_at: i64,
 }
 
 impl NetworkAccount {
@@ -34,11 +45,38 @@ impl NetworkAccount {
         !self.account_id.trim().is_empty()
     }
 
+    pub fn is_connected(&self) -> bool {
+        !self.encrypted_privkey.trim().is_empty() && !self.address.trim().is_empty()
+    }
+
     pub fn from_lookup(account_id: String, trading_account_object_id: Option<String>) -> Self {
         Self {
             indexer_account_id: Some(account_id.clone()),
             account_id,
             trading_account_object_id,
+            ..Self::default()
+        }
+    }
+
+    pub fn from_wallet(
+        address: String,
+        encrypted_privkey: String,
+        account_id: String,
+        trading_account_object_id: Option<String>,
+        connected_at: i64,
+    ) -> Self {
+        let indexer_account_id = if account_id.trim().is_empty() {
+            None
+        } else {
+            Some(account_id.clone())
+        };
+        Self {
+            account_id,
+            trading_account_object_id,
+            indexer_account_id,
+            address,
+            encrypted_privkey,
+            connected_at,
         }
     }
 }
@@ -89,6 +127,23 @@ impl StoredUser {
         .filter(|slot| slot.is_present())
     }
 
+    /// Connected wallet for one network. Account IDs alone do not count as a wallet.
+    pub fn wallet(&self, network: Network) -> Option<&NetworkAccount> {
+        match network {
+            Network::Mainnet => self.mainnet_account.as_ref(),
+            Network::Testnet => self.testnet_account.as_ref(),
+        }
+        .filter(|slot| slot.is_connected())
+    }
+
+    pub fn is_connected_on(&self, network: Network) -> bool {
+        self.wallet(network).is_some()
+    }
+
+    pub fn has_any_wallet(&self) -> bool {
+        self.is_connected_on(Network::Mainnet) || self.is_connected_on(Network::Testnet)
+    }
+
     pub fn account_slot_mut(&mut self, network: Network) -> &mut Option<NetworkAccount> {
         match network {
             Network::Mainnet => &mut self.mainnet_account,
@@ -98,7 +153,11 @@ impl StoredUser {
 
     /// Copy legacy single-network IDs onto the default network without touching the other slot.
     pub fn hydrate_legacy_accounts(&mut self, default_network: Network) {
+        self.migrate_legacy_mainnet_wallet();
         if self.account_slot(default_network).is_some() {
+            return;
+        }
+        if default_network != Network::Mainnet {
             return;
         }
         if self.account_id.trim().is_empty() {
@@ -111,21 +170,92 @@ impl StoredUser {
                 .indexer_account_id
                 .clone()
                 .or_else(|| Some(self.account_id.clone())),
+            address: self.address.clone(),
+            encrypted_privkey: self.encrypted_privkey.clone(),
+            connected_at: self.connected_at,
         };
         *self.account_slot_mut(default_network) = Some(slot);
     }
 
-    /// Keep the legacy top-level IDs aligned with the default network account.
-    pub fn sync_legacy_fields(&mut self, default_network: Network) {
-        if let Some(slot) = self.account_slot(default_network).cloned() {
+    /// Existing records stored one shared key. Keep those credentials as the Mainnet wallet.
+    pub fn migrate_legacy_mainnet_wallet(&mut self) -> bool {
+        let mut changed = false;
+        let mainnet_connected = self
+            .mainnet_account
+            .as_ref()
+            .map(|slot| slot.is_connected())
+            .unwrap_or(false);
+        if !mainnet_connected && !self.encrypted_privkey.trim().is_empty() {
+            let mut wallet = self.mainnet_account.clone().unwrap_or_default();
+            if wallet.address.trim().is_empty() {
+                wallet.address = self.address.clone();
+            }
+            wallet.encrypted_privkey = self.encrypted_privkey.clone();
+            if wallet.account_id.trim().is_empty() {
+                wallet.account_id = self.account_id.clone();
+            }
+            if wallet.trading_account_object_id.is_none() {
+                wallet.trading_account_object_id = self.trading_account_object_id.clone();
+            }
+            if wallet.indexer_account_id.is_none() {
+                wallet.indexer_account_id = self
+                    .indexer_account_id
+                    .clone()
+                    .or_else(|| Some(self.account_id.clone()));
+            }
+            if wallet.connected_at == 0 {
+                wallet.connected_at = self.connected_at;
+            }
+            self.mainnet_account = Some(wallet);
+            changed = true;
+        }
+
+        // A Testnet slot without its own key was looked up from the Mainnet address.
+        // Real.xyz Testnet uses a different wallet, so that slot is not a Testnet connection.
+        if let Some(slot) = &self.testnet_account {
+            if !slot.is_connected() {
+                self.testnet_account = None;
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    /// Keep the legacy top-level IDs aligned with the Mainnet wallet.
+    pub fn sync_legacy_fields(&mut self, _default_network: Network) {
+        if let Some(slot) = self.wallet(Network::Mainnet).cloned() {
+            self.address = slot.address;
+            self.encrypted_privkey = slot.encrypted_privkey;
             self.account_id = slot.account_id;
             self.trading_account_object_id = slot.trading_account_object_id;
             self.indexer_account_id = slot.indexer_account_id;
+            if slot.connected_at != 0 {
+                self.connected_at = slot.connected_at;
+            }
         }
     }
 
     pub fn set_network_account(&mut self, network: Network, account: NetworkAccount) {
         *self.account_slot_mut(network) = Some(account);
+    }
+
+    pub fn set_wallet(&mut self, network: Network, wallet: NetworkAccount) {
+        *self.account_slot_mut(network) = Some(wallet);
+        self.sync_legacy_fields(Network::Mainnet);
+    }
+
+    /// Remove only one network's wallet. Returns true if that network had a wallet.
+    pub fn disconnect_wallet(&mut self, network: Network) -> bool {
+        let existed = self.is_connected_on(network);
+        *self.account_slot_mut(network) = None;
+        if network == Network::Mainnet {
+            self.address.clear();
+            self.encrypted_privkey.clear();
+            self.account_id.clear();
+            self.trading_account_object_id = None;
+            self.indexer_account_id = None;
+        }
+        existed
     }
 }
 
@@ -155,6 +285,10 @@ impl UserStore {
                                         modified = true;
                                     }
                                 }
+                            }
+                            if user.migrate_legacy_mainnet_wallet() {
+                                user.sync_legacy_fields(Network::Mainnet);
+                                modified = true;
                             }
                         }
                         if modified {
@@ -326,9 +460,13 @@ mod tests {
             .unwrap();
         let user = rt.block_on(store.get_user(42)).expect("legacy user");
         assert_eq!(user.account_id, "0xacc");
+        assert_eq!(user.encrypted_privkey, "cipher");
         assert!(user.selected_network.is_none());
-        assert!(user.mainnet_account.is_none());
-        assert!(user.testnet_account.is_none());
+        let mainnet = user.wallet(Network::Mainnet).expect("legacy key becomes mainnet wallet");
+        assert_eq!(mainnet.encrypted_privkey, "cipher");
+        assert_eq!(mainnet.address, "0xabc");
+        assert_eq!(mainnet.account_id, "0xacc");
+        assert!(user.wallet(Network::Testnet).is_none());
         assert_eq!(user.selected_network_or(Network::Mainnet), Network::Mainnet);
         let _ = std::fs::remove_file(&path);
     }
@@ -350,24 +488,45 @@ mod tests {
         };
         user.hydrate_legacy_accounts(Network::Mainnet);
         assert_eq!(
-            user.account_slot(Network::Mainnet).unwrap().account_id,
+            user.wallet(Network::Mainnet).unwrap().account_id,
             "0xmain"
         );
-        assert!(user.account_slot(Network::Testnet).is_none());
+        assert_eq!(
+            user.wallet(Network::Mainnet).unwrap().encrypted_privkey,
+            "cipher"
+        );
+        assert!(user.wallet(Network::Testnet).is_none());
 
-        user.set_network_account(
+        user.set_wallet(
             Network::Testnet,
-            NetworkAccount::from_lookup("0xtest".into(), Some("0xtobj".into())),
+            NetworkAccount::from_wallet(
+                "0xtestaddr".into(),
+                "testcipher".into(),
+                "0xtest".into(),
+                Some("0xtobj".into()),
+                2,
+            ),
         );
         assert_eq!(
-            user.account_slot(Network::Mainnet).unwrap().account_id,
-            "0xmain"
+            user.wallet(Network::Mainnet).unwrap().encrypted_privkey,
+            "cipher"
         );
         assert_eq!(
-            user.account_slot(Network::Testnet).unwrap().account_id,
+            user.wallet(Network::Testnet).unwrap().encrypted_privkey,
+            "testcipher"
+        );
+        assert_eq!(
+            user.wallet(Network::Testnet).unwrap().account_id,
             "0xtest"
+        );
+        assert!(user.disconnect_wallet(Network::Testnet));
+        assert!(user.wallet(Network::Testnet).is_none());
+        assert_eq!(
+            user.wallet(Network::Mainnet).unwrap().encrypted_privkey,
+            "cipher"
         );
         user.sync_legacy_fields(Network::Mainnet);
         assert_eq!(user.account_id, "0xmain");
+        assert_eq!(user.encrypted_privkey, "cipher");
     }
 }

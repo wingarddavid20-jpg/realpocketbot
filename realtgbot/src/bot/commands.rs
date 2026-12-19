@@ -33,11 +33,11 @@ pub enum Command {
     Volume,
 
     #[command(
-        description = "Connect your wallet with IOTA private key — /connect [key]"
+        description = "Connect the wallet for the active network — /connect [key]"
     )]
     Connect(String),
 
-    #[command(description = "Disconnect wallet and delete encrypted keys")]
+    #[command(description = "Disconnect only the active network wallet")]
     Disconnect,
 
     #[command(description = "Show open positions with live PnL")]

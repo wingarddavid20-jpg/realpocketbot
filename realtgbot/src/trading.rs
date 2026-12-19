@@ -1706,14 +1706,20 @@ pub struct TradingClient {
 impl TradingClient {
     /// Build a new `TradingClient` from the loaded config.
     pub async fn new(cfg: &Config) -> BotResult<Self> {
-        Self::for_network(cfg, cfg.network, cfg.account_id.clone()).await
+        Self::for_network(cfg, cfg.network, cfg.account_id.clone(), cfg.private_key.clone()).await
     }
 
-    /// Build a trading client bound to one Real.xyz network and admin fallback account.
-    pub async fn for_network(cfg: &Config, network: Network, account_id: String) -> BotResult<Self> {
+    /// Build a trading client bound to one Real.xyz network, admin fallback account, and signing key.
+    pub async fn for_network(
+        cfg: &Config,
+        network: Network,
+        account_id: String,
+        private_key: String,
+    ) -> BotResult<Self> {
         let mut local = cfg.clone();
         local.network = network;
         local.account_id = account_id;
+        local.private_key = private_key;
         let signer: Signer = local.private_key.as_str().into();
         let client = match network {
             Network::Testnet => SigningClient::new_testnet(signer),
@@ -3005,7 +3011,11 @@ impl TradingClient {
                 }
                 continue;
             }
-            if let Some(lookup) = self.lookup_account_by_address(&user.address).await {
+            let address = user
+                .wallet(self.config.network)
+                .map(|wallet| wallet.address.clone())
+                .unwrap_or_else(|| user.address.clone());
+            if let Some(lookup) = self.lookup_account_by_address(&address).await {
                 user.set_network_account(
                     self.config.network,
                     crate::users::NetworkAccount::from_lookup(
@@ -5463,7 +5473,16 @@ pub struct TradingHub {
 impl TradingHub {
     /// Build signing clients for both networks. Market preload failures are non-fatal.
     pub async fn new(cfg: &Config) -> BotResult<Self> {
-        let admin_address = derive_address_from_key(&cfg.private_key).ok();
+        let mainnet_key = cfg.private_key.clone();
+        let testnet_key = cfg
+            .testnet_private_key
+            .clone()
+            .unwrap_or_else(|| {
+                warn!("TESTNET_PRIVATE_KEY is unset; testnet admin fallback will use PRIVATE_KEY until a testnet key is configured");
+                cfg.private_key.clone()
+            });
+        let mainnet_address = derive_address_from_key(&mainnet_key).ok();
+        let testnet_address = derive_address_from_key(&testnet_key).ok();
         let mainnet_explicit = if cfg.network == Network::Mainnet {
             Some(cfg.account_id.clone())
         } else {
@@ -5479,20 +5498,22 @@ impl TradingHub {
         let mainnet_account = resolve_admin_account_id(
             Network::Mainnet,
             mainnet_explicit,
-            admin_address.as_deref(),
+            mainnet_address.as_deref(),
         )
         .await
-        .unwrap_or_else(|| admin_address.clone().unwrap_or_default());
+        .unwrap_or_else(|| mainnet_address.clone().unwrap_or_default());
         let testnet_account = resolve_admin_account_id(
             Network::Testnet,
             testnet_explicit,
-            admin_address.as_deref(),
+            testnet_address.as_deref(),
         )
         .await
-        .unwrap_or_else(|| admin_address.clone().unwrap_or_default());
+        .unwrap_or_else(|| testnet_address.clone().unwrap_or_default());
 
-        let mainnet = TradingClient::for_network(cfg, Network::Mainnet, mainnet_account).await?;
-        let testnet = TradingClient::for_network(cfg, Network::Testnet, testnet_account).await?;
+        let mainnet =
+            TradingClient::for_network(cfg, Network::Mainnet, mainnet_account, mainnet_key).await?;
+        let testnet =
+            TradingClient::for_network(cfg, Network::Testnet, testnet_account, testnet_key).await?;
         Ok(Self { mainnet, testnet })
     }
 
