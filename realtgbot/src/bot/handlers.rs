@@ -59,14 +59,17 @@ pub fn main_menu_keyboard(is_connected: bool, network: Network) -> InlineKeyboar
             ],
             vec![
                 InlineKeyboardButton::callback("📜 History", "action:history"),
-                InlineKeyboardButton::callback("🔌 Disconnect Wallet", "action:disconnect"),
+                InlineKeyboardButton::callback(
+                    format!("🔌 Disconnect {} Wallet", network.display_name()),
+                    "action:disconnect",
+                ),
             ],
         ])
     } else {
         InlineKeyboardMarkup::new(vec![
             network_toggle_row(network),
             vec![InlineKeyboardButton::callback(
-                "🔗 Connect Wallet",
+                format!("🔗 Connect {} Wallet", network.display_name()),
                 "action:connect",
             )],
             vec![
@@ -91,10 +94,10 @@ pub fn connect_prompt_keyboard() -> InlineKeyboardMarkup {
     )]])
 }
 
-pub fn unconnected_keyboard() -> InlineKeyboardMarkup {
+pub fn unconnected_keyboard(network: Network) -> InlineKeyboardMarkup {
     InlineKeyboardMarkup::new(vec![
         vec![InlineKeyboardButton::callback(
-            "🔗 Connect Wallet",
+            format!("🔗 Connect {} Wallet", network.display_name()),
             "action:connect",
         )],
         vec![InlineKeyboardButton::callback(
@@ -348,6 +351,20 @@ async fn menu_keyboard_for(state: &BotState, user_id: u64, is_connected: bool) -
     main_menu_keyboard(is_connected, user_network(state, user_id).await)
 }
 
+async fn connected_on_active_network(state: &BotState, user_id: u64) -> bool {
+    let network = state.network_for(user_id).await;
+    state.is_connected_on(user_id, network).await
+}
+
+async fn decrypt_active_wallet(
+    state: &BotState,
+    user_id: u64,
+) -> Result<zeroize::Zeroizing<String>, String> {
+    let encrypted = state.active_wallet_key(user_id).await?;
+    crate::crypto::decrypt_user_key(&state.config.encryption_key, user_id, &encrypted)
+        .map_err(|e| e.to_string())
+}
+
 fn network_header(network: Network) -> String {
     format!("{}\n", network.badge())
 }
@@ -376,7 +393,7 @@ async fn load_active_account(
     let user = match state.hydrated_user(user_id).await {
         Some(u) => u,
         None => {
-            show_not_connected_notice(bot, chat_id, message_id).await?;
+            show_not_connected_notice(bot, chat_id, message_id, user_id, state).await?;
             return Ok(None);
         }
     };
@@ -543,7 +560,7 @@ pub async fn handle_message(bot: Bot, msg: Message, state: Arc<BotState>) -> Res
             }
         }
         None => {
-            let is_connected = state.users.get_user(user_id).await.is_some();
+            let is_connected = connected_on_active_network(&state, user_id).await;
             bot.send_message(
                 chat_id,
                 "❓ Tap a button below or send /start to open the menu:",
@@ -620,8 +637,8 @@ pub async fn handle_callback(
         ))
         .await?;
     } else if let Some(sym) = data.strip_prefix("menu:close:") {
-        if state.users.get_user(user_id).await.is_none() {
-            Box::pin(show_not_connected_notice(&bot, chat_id, Some(message_id))).await?;
+        if !connected_on_active_network(&state, user_id).await {
+            Box::pin(show_not_connected_notice(&bot, chat_id, Some(message_id), user_id, &state)).await?;
         } else {
             Box::pin(show_close_options_menu(
                 &bot,
@@ -632,8 +649,8 @@ pub async fn handle_callback(
             .await?;
         }
     } else if let Some(rest) = data.strip_prefix("trade:") {
-        if state.users.get_user(user_id).await.is_none() {
-            Box::pin(show_not_connected_notice(&bot, chat_id, Some(message_id))).await?;
+        if !connected_on_active_network(&state, user_id).await {
+            Box::pin(show_not_connected_notice(&bot, chat_id, Some(message_id), user_id, &state)).await?;
         } else {
             let parts: Vec<&str> = rest.split(':').collect();
             if parts.len() == 2 {
@@ -671,8 +688,8 @@ pub async fn handle_callback(
             .await?;
         }
     } else if let Some(sym) = data.strip_prefix("close_custom:") {
-        if state.users.get_user(user_id).await.is_none() {
-            Box::pin(show_not_connected_notice(&bot, chat_id, Some(message_id))).await?;
+        if !connected_on_active_network(&state, user_id).await {
+            Box::pin(show_not_connected_notice(&bot, chat_id, Some(message_id), user_id, &state)).await?;
         } else {
             Box::pin(prompt_custom_close_percentage(
                 &bot,
@@ -835,28 +852,41 @@ async fn show_main_menu(
     let network = state.network_for(user_id).await;
     let maybe_user = state.hydrated_user(user_id).await;
 
-    let (status_line, is_connected) = match maybe_user {
-        Some(ref u) => {
-            let short = if u.address.len() > 14 {
-                format!("{}…{}", &u.address[..8], &u.address[u.address.len() - 6..])
+    let (status_line, is_connected) = match maybe_user.as_ref().and_then(|u| u.wallet(network)) {
+        Some(wallet) => {
+            let short = if wallet.address.len() > 14 {
+                format!(
+                    "{}…{}",
+                    &wallet.address[..8],
+                    &wallet.address[wallet.address.len() - 6..]
+                )
             } else {
-                u.address.clone()
+                wallet.address.clone()
             };
-            let account_line = match u.account_slot(network) {
-                Some(slot) => format!("Account ID: `{}`", slot.account_id),
-                None => format!(
+            let account_line = if wallet.is_present() {
+                format!("Account ID: `{}`", wallet.account_id)
+            } else {
+                format!(
                     "Account: *not created on {} yet* — create one at {}",
                     network.display_name(),
                     network.app_url()
-                ),
+                )
             };
             (
-                format!("🟢 Connected: `{short}`\n{account_line}"),
+                format!(
+                    "🟢 {} wallet connected: `{short}`\n{account_line}",
+                    network.display_name()
+                ),
                 true,
             )
         }
         None => (
-            "⚪ Wallet: *Not Connected* (Tap Connect Wallet to start)".to_string(),
+            format!(
+                "⚪ {} wallet: *Not Connected*\nTap *Connect {} Wallet* to link the {} key.",
+                network.display_name(),
+                network.display_name(),
+                network.display_name()
+            ),
             false,
         ),
     };
@@ -1039,11 +1069,27 @@ async fn show_not_connected_notice(
     bot: &Bot,
     chat_id: ChatId,
     message_id: Option<MessageId>,
+    user_id: u64,
+    state: &BotState,
 ) -> ResponseResult<()> {
-    let text = "⚠️ *Wallet Not Connected*\n\n\
-                You must connect your IOTA wallet before viewing your balance or placing trades.\n\n\
-                Tap *Connect Wallet* below to link your account securely:";
-    edit_or_send(bot, chat_id, message_id, text, unconnected_keyboard()).await
+    let network = state.network_for(user_id).await;
+    let text = format!(
+        "⚠️ *{} Wallet Not Connected*\n\n\
+         Connect the {} IOTA wallet before viewing balances or placing trades on this network.\n\
+         Mainnet and Testnet wallets are stored separately.\n\n\
+         Tap *Connect {} Wallet* below:",
+        network.display_name(),
+        network.display_name(),
+        network.display_name(),
+    );
+    edit_or_send(
+        bot,
+        chat_id,
+        message_id,
+        &text,
+        unconnected_keyboard(network),
+    )
+    .await
 }
 
 async fn show_balance_view(
@@ -1113,7 +1159,7 @@ async fn show_volume_view(
     let (account_id, indexer_id) = match user_opt {
         Some(ref u) => (active.account_id.clone(), active.indexer_account_id.clone()),
         None => {
-            return show_not_connected_notice(bot, chat_id, message_id).await;
+            return show_not_connected_notice(bot, chat_id, message_id, user_id, state).await;
         }
     };
 
@@ -1170,7 +1216,7 @@ async fn show_positions_view(
     let user_opt = state.users.get_user(user_id).await;
     let user = match user_opt {
         Some(u) => u,
-        None => return show_not_connected_notice(bot, chat_id, message_id).await,
+        None => return show_not_connected_notice(bot, chat_id, message_id, user_id, state).await,
     };
 
     send_typing(bot, chat_id).await;
@@ -1280,7 +1326,7 @@ async fn show_orders_view(
                 Some(eff_acc),
             )
         }
-        None => return show_not_connected_notice(bot, chat_id, message_id).await,
+        None => return show_not_connected_notice(bot, chat_id, message_id, user_id, state).await,
     };
 
     send_typing(bot, chat_id).await;
@@ -1411,11 +1457,15 @@ async fn handle_cancel_order_button(
     let network = state.network_for(user_id).await;
     let trading = state.client(network).clone();
     let user_opt = state.hydrated_user(user_id).await;
+    let connected = user_opt
+        .as_ref()
+        .map(|u| u.is_connected_on(network))
+        .unwrap_or(false);
     let is_admin = state.config.admin_user_id == Some(user_id);
-    if user_opt.is_none() && !is_admin {
-        return show_not_connected_notice(bot, chat_id, message_id).await;
+    if !connected && !is_admin {
+        return show_not_connected_notice(bot, chat_id, message_id, user_id, state).await;
     }
-    let active = if user_opt.is_some() {
+    let active = if connected {
         match state.active_account(user_id).await {
             Ok(a) => Some(a),
             Err(msg) => {
@@ -1455,12 +1505,8 @@ async fn handle_cancel_order_button(
     send_typing(bot, chat_id).await;
 
     let market_sym = BotState::market_name(&market_id);
-    let res = if let Some(user) = user_opt {
-        let decrypted = match crate::crypto::decrypt_user_key(
-            &state.config.encryption_key,
-            user_id,
-            &user.encrypted_privkey,
-        ) {
+    let res = if connected {
+        let decrypted = match decrypt_active_wallet(state, user_id).await {
             Ok(k) => k,
             Err(e) => {
                 bot.send_message(chat_id, format!("❌ Decryption error: {e}"))
@@ -1560,7 +1606,7 @@ async fn show_history_view(
     let user_opt = state.users.get_user(user_id).await;
     let user = match user_opt {
         Some(u) => u,
-        None => return show_not_connected_notice(bot, chat_id, message_id).await,
+        None => return show_not_connected_notice(bot, chat_id, message_id, user_id, state).await,
     };
 
     send_typing(bot, chat_id).await;
@@ -1817,19 +1863,8 @@ async fn handle_connect_private_key(
         }
     };
 
-    // Look up this wallet on both networks. Account IDs are stored separately.
-    let mainnet_lookup = state
-        .client(Network::Mainnet)
-        .lookup_account_by_address(&address)
-        .await;
-    let testnet_lookup = state
-        .client(Network::Testnet)
-        .lookup_account_by_address(&address)
-        .await;
-    let selected_lookup = match network {
-        Network::Mainnet => mainnet_lookup.clone(),
-        Network::Testnet => testnet_lookup.clone(),
-    };
+    // Look up this key only on the currently selected network.
+    let selected_lookup = trading.lookup_account_by_address(&address).await;
     let (account_id, trading_account_obj_id) = match selected_lookup {
         Some(lookup) => (lookup.account_id, lookup.trading_account_object_id),
         None => (String::new(), None),
@@ -1851,44 +1886,36 @@ async fn handle_connect_private_key(
             }
         };
 
-    let default_slot = match state.config.network {
-        Network::Mainnet => mainnet_lookup.as_ref(),
-        Network::Testnet => testnet_lookup.as_ref(),
+    let mut user_record = match state.hydrated_user(user_id).await {
+        Some(existing) => existing,
+        None => crate::users::StoredUser {
+            telegram_id: user_id,
+            username: username.clone(),
+            address: String::new(),
+            account_id: String::new(),
+            trading_account_object_id: None,
+            indexer_account_id: None,
+            encrypted_privkey: String::new(),
+            connected_at: chrono::Utc::now().timestamp(),
+            selected_network: Some(network.as_str().to_string()),
+            mainnet_account: None,
+            testnet_account: None,
+        },
     };
-    let (legacy_account_id, legacy_obj, legacy_indexer) = if let Some(lookup) = default_slot {
-        (
-            lookup.account_id.clone(),
-            lookup.trading_account_object_id.clone(),
-            Some(lookup.account_id.clone()),
-        )
-    } else if !account_id.is_empty() {
-        (
+    if username.is_some() {
+        user_record.username = username;
+    }
+    user_record.selected_network = Some(network.as_str().to_string());
+    user_record.set_wallet(
+        network,
+        crate::users::NetworkAccount::from_wallet(
+            address.clone(),
+            encrypted,
             account_id.clone(),
             trading_account_obj_id.clone(),
-            Some(account_id.clone()),
-        )
-    } else {
-        (address.clone(), None, None)
-    };
-
-    let mut user_record = crate::users::StoredUser {
-        telegram_id: user_id,
-        username,
-        address: address.clone(),
-        account_id: legacy_account_id,
-        trading_account_object_id: legacy_obj,
-        indexer_account_id: legacy_indexer,
-        encrypted_privkey: encrypted,
-        connected_at: chrono::Utc::now().timestamp(),
-        selected_network: Some(network.as_str().to_string()),
-        mainnet_account: mainnet_lookup.map(|l| {
-            crate::users::NetworkAccount::from_lookup(l.account_id, l.trading_account_object_id)
-        }),
-        testnet_account: testnet_lookup.map(|l| {
-            crate::users::NetworkAccount::from_lookup(l.account_id, l.trading_account_object_id)
-        }),
-    };
-    user_record.sync_legacy_fields(state.config.network);
+            chrono::Utc::now().timestamp(),
+        ),
+    );
 
     if let Err(e) = state.users.save_user(user_record).await {
         bot.send_message(
@@ -1965,9 +1992,16 @@ async fn cmd_connect(
         state.set_session(chat_id, pending).await;
         bot.send_message(
             chat_id,
-            "🔐 *Connect to Pocket Real*\n\n\
-             Please reply with your IOTA private key (`iotaprivkey1...`).\n\n\
-             🛡️ *Security Guarantees:*\n\
+            format!(
+            "🔐 *Connect {} Wallet*\n\n\
+             Network: *{}*\n\
+             Please reply with the IOTA private key for *{}* (`iotaprivkey1...`).\n\
+             This does not change your {} wallet.\n\n",
+            network.display_name(),
+            network.badge(),
+            network.display_name(),
+            network.other().display_name(),
+            ) + "🛡️ *Security Guarantees:*\n\
              • Your message will be **instantly deleted** upon receipt.\n\
              • Your key is encrypted with **AES-256-GCM** before storage.\n\
              • The plain key is never logged and never stored on disk.\n\
@@ -1991,17 +2025,35 @@ async fn cmd_disconnect(
     state: &BotState,
 ) -> ResponseResult<()> {
     let network = state.network_for(user_id).await;
-    let trading = state.client(network).clone();
     state.clear_session(chat_id).await;
-    let removed = state.users.remove_user(user_id).await.unwrap_or(false);
-    let msg = if removed {
-        "🗑️ *Wallet Disconnected*\n\nYour encrypted keys and account records have been permanently erased from the bot."
+    let removed = if let Some(mut user) = state.hydrated_user(user_id).await {
+        let removed = user.disconnect_wallet(network);
+        if user.has_any_wallet() {
+            let _ = state.users.save_user(user).await;
+        } else {
+            let _ = state.users.remove_user(user_id).await;
+        }
+        removed
     } else {
-        "ℹ️ No connected wallet found."
+        false
+    };
+    let msg = if removed {
+        format!(
+            "🗑️ *{} Wallet Disconnected*\n\nThe {} encrypted key and account records were removed.\nYour {} wallet was not changed.",
+            network.display_name(),
+            network.display_name(),
+            network.other().display_name(),
+        )
+    } else {
+        format!(
+            "ℹ️ No {} wallet is connected.",
+            network.display_name()
+        )
     };
 
+    let still_connected = connected_on_active_network(state, user_id).await;
     bot.send_message(chat_id, msg)
-        .reply_markup(menu_keyboard_for(state, user_id, false).await)
+        .reply_markup(menu_keyboard_for(state, user_id, still_connected).await)
         .parse_mode(ParseMode::Markdown)
         .await?;
 
@@ -2028,8 +2080,8 @@ async fn start_trade_from_button(
             return Ok(());
         }
     };
-    if state.users.get_user(user_id).await.is_none() {
-        return show_not_connected_notice(bot, chat_id, message_id).await;
+    if !connected_on_active_network(state, user_id).await {
+        return show_not_connected_notice(bot, chat_id, message_id, user_id, state).await;
     }
 
     let market_id = match state.resolve_market_on(network, symbol) {
@@ -2111,7 +2163,7 @@ async fn handle_order_size_percentage(
     let user = match state.users.get_user(user_id).await {
         Some(u) => u,
         None => {
-            show_not_connected_notice(bot, chat_id, None).await?;
+            show_not_connected_notice(bot, chat_id, None, user_id, state).await?;
             return Ok(());
         }
     };
@@ -2324,7 +2376,7 @@ async fn execute_button_close(
     let user_opt = state.users.get_user(user_id).await;
     let user = match user_opt {
         Some(u) => u,
-        None => return show_not_connected_notice(bot, chat_id, message_id).await,
+        None => return show_not_connected_notice(bot, chat_id, message_id, user_id, state).await,
     };
 
     let market_id = match state.resolve_market_on(network, symbol) {
@@ -2382,11 +2434,7 @@ async fn execute_button_close(
     let close_side = if is_pos_long { "Sell" } else { "Buy" };
 
     // Decrypt key into Zeroizing buffer
-    let decrypted = match crate::crypto::decrypt_user_key(
-        &state.config.encryption_key,
-        user_id,
-        &user.encrypted_privkey,
-    ) {
+    let decrypted = match decrypt_active_wallet(state, user_id).await {
         Ok(k) => k,
         Err(e) => {
             let err_text = format!("❌ *Decryption Error*\n\n{e}");
@@ -2559,7 +2607,7 @@ async fn handle_trade_step(
                 let user = match state.users.get_user(user_id).await {
                     Some(u) => u,
                     None => {
-                        show_not_connected_notice(bot, chat_id, None).await?;
+                        show_not_connected_notice(bot, chat_id, None, user_id, state).await?;
                         return Ok(());
                     }
                 };
@@ -2934,7 +2982,7 @@ async fn execute_conversational_trade(
     let user_opt = state.users.get_user(user_id).await;
     let user = match user_opt {
         Some(u) => u,
-        None => return show_not_connected_notice(bot, chat_id, None).await,
+        None => return show_not_connected_notice(bot, chat_id, None, user_id, state).await,
     };
 
     if matches!(order_type, crate::bot::state::OrderTypeChoice::Limit) {
@@ -3094,11 +3142,7 @@ async fn execute_conversational_trade(
     );
 
     // Decrypt key into Zeroizing buffer
-    let decrypted = match crate::crypto::decrypt_user_key(
-        &state.config.encryption_key,
-        user_id,
-        &user.encrypted_privkey,
-    ) {
+    let decrypted = match decrypt_active_wallet(state, user_id).await {
         Ok(k) => k,
         Err(e) => {
             bot.send_message(chat_id, format!("❌ *Decryption Error*\n\n{e}"))
@@ -3329,11 +3373,15 @@ async fn cmd_help(
 ) -> ResponseResult<()> {
     let network = state.network_for(user_id).await;
     let trading = state.client(network).clone();
-    let is_connected = state.users.get_user(user_id).await.is_some();
+    let is_connected = connected_on_active_network(state, user_id).await;
     let conn_status = if is_connected {
-        "🟢 *Wallet Connected*"
+        format!("🟢 *{} Wallet Connected*", network.display_name())
     } else {
-        "⚪ *Wallet Not Connected* — send `/connect` to link your key"
+        format!(
+            "⚪ *{} Wallet Not Connected* — send `/connect` to link the {} key",
+            network.display_name(),
+            network.display_name()
+        )
     };
 
     let msg = format!(
@@ -3343,8 +3391,8 @@ async fn cmd_help(
          • `/start` — Open interactive trading menu\n\
          • `/positions` — View open positions & live PnL\n\
          • `/orders` — View and cancel open limit orders\n\
-         • `/connect` — Connect wallet (`iotaprivkey1...`)\n\
-         • `/disconnect` — Disconnect wallet & purge keys\n\
+         • `/connect` — Connect the wallet for the active network\n\
+         • `/disconnect` — Disconnect only the active network wallet\n\
          • `/balance` — View total equity and available margin\n\
          • `/volume` — View your total volume breakdown\n\
          • `/history` — View your recent trade fills\n\
@@ -3584,14 +3632,7 @@ async fn cmd_network(
             Some(network) => {
                 state.set_network_for(user_id, network).await;
                 state.clear_session(chat_id).await;
-                let text = format!(
-                    "✅ Switched to *{}*\n\nMarkets, balances, positions, and orders now use this network.",
-                    network.badge()
-                );
-                bot.send_message(chat_id, text)
-                    .reply_markup(menu_keyboard_for(state, user_id, state.users.get_user(user_id).await.is_some()).await)
-                    .parse_mode(ParseMode::Markdown)
-                    .await?;
+                Box::pin(show_main_menu(bot, chat_id, None, user_id, state)).await?;
                 return Ok(());
             }
             None => {
@@ -3633,8 +3674,8 @@ async fn cmd_long(
             return Ok(());
         }
     };
-    if state.users.get_user(user_id).await.is_none() {
-        return show_not_connected_notice(bot, chat_id, None).await;
+    if !connected_on_active_network(state, user_id).await {
+        return show_not_connected_notice(bot, chat_id, None, user_id, state).await;
     }
 
     let tokens: Vec<&str> = args.split_whitespace().collect();
@@ -3669,11 +3710,7 @@ async fn cmd_long(
     send_typing(bot, chat_id).await;
 
     let user = state.users.get_user(user_id).await.unwrap();
-    let decrypted = match crate::crypto::decrypt_user_key(
-        &state.config.encryption_key,
-        user_id,
-        &user.encrypted_privkey,
-    ) {
+    let decrypted = match decrypt_active_wallet(state, user_id).await {
         Ok(k) => k,
         Err(e) => {
             bot.send_message(chat_id, format!("❌ Decryption error: {e}"))
@@ -3765,8 +3802,8 @@ async fn cmd_short(
             return Ok(());
         }
     };
-    if state.users.get_user(user_id).await.is_none() {
-        return show_not_connected_notice(bot, chat_id, None).await;
+    if !connected_on_active_network(state, user_id).await {
+        return show_not_connected_notice(bot, chat_id, None, user_id, state).await;
     }
 
     let tokens: Vec<&str> = args.split_whitespace().collect();
@@ -3801,11 +3838,7 @@ async fn cmd_short(
     send_typing(bot, chat_id).await;
 
     let user = state.users.get_user(user_id).await.unwrap();
-    let decrypted = match crate::crypto::decrypt_user_key(
-        &state.config.encryption_key,
-        user_id,
-        &user.encrypted_privkey,
-    ) {
+    let decrypted = match decrypt_active_wallet(state, user_id).await {
         Ok(k) => k,
         Err(e) => {
             bot.send_message(chat_id, format!("❌ Decryption error: {e}"))
@@ -3900,7 +3933,7 @@ async fn cmd_close(
     let user_opt = state.users.get_user(user_id).await;
     let user = match user_opt {
         Some(u) => u,
-        None => return show_not_connected_notice(bot, chat_id, None).await,
+        None => return show_not_connected_notice(bot, chat_id, None, user_id, state).await,
     };
 
     let tokens: Vec<&str> = args.split_whitespace().collect();
@@ -3983,11 +4016,7 @@ async fn cmd_close(
     let close_side = if is_pos_long { "Sell" } else { "Buy" };
 
     // Decrypt key into Zeroizing buffer
-    let decrypted = match crate::crypto::decrypt_user_key(
-        &state.config.encryption_key,
-        user_id,
-        &user.encrypted_privkey,
-    ) {
+    let decrypted = match decrypt_active_wallet(state, user_id).await {
         Ok(k) => k,
         Err(e) => {
             bot.send_message(chat_id, format!("❌ Decryption error: {e}"))

@@ -122,36 +122,60 @@ impl BotState {
 
     pub async fn set_network_for(&self, user_id: u64, network: Network) {
         if let Some(mut user) = self.users.get_user(user_id).await {
-            user.hydrate_legacy_accounts(self.config.network);
+            user.migrate_legacy_mainnet_wallet();
+            user.hydrate_legacy_accounts(Network::Mainnet);
             user.selected_network = Some(network.as_str().to_string());
             let _ = self.users.save_user(user).await;
         }
         let _ = self.network_prefs.set(user_id, network).await;
     }
 
-    /// Load a connected user, hydrate legacy IDs, and refresh the selected network's account.
+    /// Load a user record, migrate legacy Mainnet credentials, and refresh the selected network account.
     pub async fn hydrated_user(&self, user_id: u64) -> Option<StoredUser> {
         let mut user = self.users.get_user(user_id).await?;
-        user.hydrate_legacy_accounts(self.config.network);
+        let migrated = user.migrate_legacy_mainnet_wallet();
+        user.hydrate_legacy_accounts(Network::Mainnet);
         let network = user.selected_network_or(self.config.network);
-        if user.account_slot(network).is_none() {
-            if let Some(lookup) = self
-                .client(network)
-                .lookup_account_by_address(&user.address)
-                .await
-            {
-                user.set_network_account(
-                    network,
-                    NetworkAccount::from_lookup(
-                        lookup.account_id,
-                        lookup.trading_account_object_id,
-                    ),
-                );
-                user.sync_legacy_fields(self.config.network);
-                let _ = self.users.save_user(user.clone()).await;
+        let mut changed = migrated;
+        if let Some(wallet) = user.wallet(network).cloned() {
+            if !wallet.is_present() {
+                if let Some(lookup) = self
+                    .client(network)
+                    .lookup_account_by_address(&wallet.address)
+                    .await
+                {
+                    let mut updated = wallet;
+                    updated.account_id = lookup.account_id.clone();
+                    updated.indexer_account_id = Some(lookup.account_id);
+                    updated.trading_account_object_id = lookup.trading_account_object_id;
+                    user.set_wallet(network, updated);
+                    changed = true;
+                }
             }
         }
+        if changed {
+            user.sync_legacy_fields(Network::Mainnet);
+            let _ = self.users.save_user(user.clone()).await;
+        }
         Some(user)
+    }
+
+    pub async fn is_connected_on(&self, user_id: u64, network: Network) -> bool {
+        self.hydrated_user(user_id)
+            .await
+            .map(|user| user.is_connected_on(network))
+            .unwrap_or(false)
+    }
+
+    pub async fn active_wallet_key(&self, user_id: u64) -> Result<String, String> {
+        let network = self.network_for(user_id).await;
+        let user = self
+            .hydrated_user(user_id)
+            .await
+            .ok_or_else(|| missing_wallet_message(network))?;
+        user.wallet(network)
+            .map(|wallet| wallet.encrypted_privkey.clone())
+            .ok_or_else(|| missing_wallet_message(network))
     }
 
     pub async fn active_account(&self, user_id: u64) -> Result<ActiveAccount, String> {
@@ -159,20 +183,25 @@ impl BotState {
         let user = match self.hydrated_user(user_id).await {
             Some(u) => u,
             None => {
-                return Err("Wallet is not connected.".into());
+                return Err(missing_wallet_message(network));
             }
         };
-        match user.account_slot(network) {
-            Some(slot) => Ok(ActiveAccount {
+        let wallet = match user.wallet(network) {
+            Some(wallet) => wallet,
+            None => return Err(missing_wallet_message(network)),
+        };
+        if wallet.is_present() {
+            Ok(ActiveAccount {
                 network,
-                account_id: slot.account_id.clone(),
-                indexer_account_id: slot
+                account_id: wallet.account_id.clone(),
+                indexer_account_id: wallet
                     .indexer_account_id
                     .clone()
-                    .or_else(|| Some(slot.account_id.clone())),
-                trading_account_object_id: slot.trading_account_object_id.clone(),
-            }),
-            None => Err(missing_account_message(network, &user.address)),
+                    .or_else(|| Some(wallet.account_id.clone())),
+                trading_account_object_id: wallet.trading_account_object_id.clone(),
+            })
+        } else {
+            Err(missing_account_message(network, &wallet.address))
         }
     }
 
@@ -234,6 +263,19 @@ impl BotState {
             .collect::<Vec<_>>()
             .join(", ")
     }
+}
+
+pub fn missing_wallet_message(network: Network) -> String {
+    format!(
+        "⚠️ *{} wallet not connected*\n\n\
+         Connect the IOTA wallet for *{}* before trading on this network.\n\
+         Your {} wallet is stored separately and was not changed.\n\n\
+         Tap *Connect {} Wallet* or send `/connect`.",
+        network.display_name(),
+        network.display_name(),
+        network.other().display_name(),
+        network.display_name(),
+    )
 }
 
 pub fn missing_account_message(network: Network, address: &str) -> String {

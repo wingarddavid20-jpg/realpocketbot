@@ -9,6 +9,7 @@
 //! - `DEFAULT_MARKET`     — default market object ID if omitted from commands
 //! - `NETWORK`            — `testnet` (default) or `mainnet`; default network for new users
 //! - `TESTNET_ACCOUNT_ID` — optional admin fallback account on testnet (`0x…`)
+//! - `TESTNET_PRIVATE_KEY` — optional admin fallback IOTA key for testnet (`iotaprivkey1…`)
 
 use crate::error::BotError;
 use serde::{Deserialize, Serialize};
@@ -25,6 +26,8 @@ pub struct Config {
     pub account_id: String,
     /// Optional admin fallback account ID on testnet
     pub testnet_account_id: Option<String>,
+    /// Optional admin fallback private key on testnet. Never logged.
+    pub testnet_private_key: Option<String>,
     /// Optional default market object ID
     pub default_market: Option<String>,
     /// Default network for new users and process-level fallback
@@ -166,6 +169,19 @@ impl Config {
             }
         }
 
+        let testnet_private_key = env::var("TESTNET_PRIVATE_KEY")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        if let Some(ref key) = testnet_private_key {
+            if !key.starts_with("iotaprivkey1") {
+                return Err(BotError::Config(
+                    "TESTNET_PRIVATE_KEY must be an IOTA bech32 key starting with 'iotaprivkey1'"
+                        .into(),
+                ));
+            }
+        }
+
         let network = match env::var("NETWORK").as_deref() {
             Ok("mainnet") => Network::Mainnet,
             _ => Network::Testnet, // default
@@ -184,6 +200,7 @@ impl Config {
             private_key,
             account_id,
             testnet_account_id,
+            testnet_private_key,
             default_market,
             network,
             encryption_key,
