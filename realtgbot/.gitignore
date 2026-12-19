@@ -4,3 +4,4 @@ Cargo.lock
 .env.*
 users.json
 alerts.json
+network_prefs.json

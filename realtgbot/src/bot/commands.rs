@@ -57,4 +57,7 @@ pub enum Command {
 
     #[command(description = "Cancel active trade setup")]
     Cancel,
+
+    #[command(description = "Show or switch Mainnet / Testnet — /network [mainnet|testnet]")]
+    Network(String),
 }

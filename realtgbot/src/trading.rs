@@ -27,25 +27,83 @@ use crate::{
 
 // ─── Global Dynamic Market Names & Precision Cache ──────────────────────────
 
-/// Global map for instantaneous market_id -> base_asset symbol resolution.
-static CACHED_MARKET_NAMES: std::sync::RwLock<Option<HashMap<String, String>>> =
+#[derive(Default)]
+struct NetworkMarketCache {
+    names: HashMap<String, String>,
+    decimals: HashMap<String, usize>,
+    lot_sizes: HashMap<String, f64>,
+    price_decimals: HashMap<String, usize>,
+    max_leverage: HashMap<String, f64>,
+}
+
+/// Per-network caches so Mainnet and Testnet market IDs / precision never overwrite each other.
+static NETWORK_MARKET_CACHES: std::sync::RwLock<Option<HashMap<Network, NetworkMarketCache>>> =
     std::sync::RwLock::new(None);
 
-/// Global map for instantaneous market_id / symbol / base_asset -> quantity decimal precision.
-static CACHED_MARKET_DECIMALS: std::sync::RwLock<Option<HashMap<String, usize>>> =
-    std::sync::RwLock::new(None);
+fn with_network_cache<T>(network: Network, f: impl FnOnce(&NetworkMarketCache) -> T) -> Option<T> {
+    let guard = NETWORK_MARKET_CACHES.read().ok()?;
+    let caches = guard.as_ref()?;
+    caches.get(&network).map(f)
+}
 
-/// Global map for instantaneous market_id / symbol / base_asset -> minimum order lot size.
-static CACHED_MARKET_LOT_SIZES: std::sync::RwLock<Option<HashMap<String, f64>>> =
-    std::sync::RwLock::new(None);
+fn with_network_cache_mut(network: Network, f: impl FnOnce(&mut NetworkMarketCache)) {
+    if let Ok(mut guard) = NETWORK_MARKET_CACHES.write() {
+        let caches = guard.get_or_insert_with(HashMap::new);
+        f(caches.entry(network).or_default());
+    }
+}
 
-/// Global map for instantaneous market_id / symbol / base_asset -> price decimal precision.
-static CACHED_MARKET_PRICE_DECIMALS: std::sync::RwLock<Option<HashMap<String, usize>>> =
-    std::sync::RwLock::new(None);
+fn lookup_across_networks<T: Clone>(
+    identifier: &str,
+    pick: impl Fn(&NetworkMarketCache, &str) -> Option<T>,
+) -> Option<T> {
+    let key = identifier.trim().to_lowercase();
+    let guard = NETWORK_MARKET_CACHES.read().ok()?;
+    let caches = guard.as_ref()?;
+    // Market object IDs are unique per network, so a 0x lookup can scan both caches.
+    if key.starts_with("0x") {
+        for cache in caches.values() {
+            if let Some(value) = pick(cache, &key) {
+                return Some(value);
+            }
+        }
+        return None;
+    }
+    None
+}
 
-/// Global map for instantaneous market_id / symbol / base_asset -> max allowed leverage.
-static CACHED_MARKET_MAX_LEVERAGE: std::sync::RwLock<Option<HashMap<String, f64>>> =
-    std::sync::RwLock::new(None);
+fn network_owning_market(market: &str) -> Option<Network> {
+    let key = market.trim().to_lowercase();
+    let guard = NETWORK_MARKET_CACHES.read().ok()?;
+    let caches = guard.as_ref()?;
+    for (network, cache) in caches {
+        if cache.names.contains_key(&key)
+            || cache.decimals.contains_key(&key)
+            || cache.price_decimals.contains_key(&key)
+        {
+            return Some(*network);
+        }
+    }
+    None
+}
+
+fn set_cached_market_decimals_for_market(market: &str, decimals: usize) {
+    if let Some(network) = network_owning_market(market) {
+        set_cached_market_decimals(network, market, decimals);
+    } else {
+        set_cached_market_decimals(Network::Mainnet, market, decimals);
+        set_cached_market_decimals(Network::Testnet, market, decimals);
+    }
+}
+
+fn set_cached_market_price_decimals_for_market(market: &str, decimals: usize) {
+    if let Some(network) = network_owning_market(market) {
+        set_cached_market_price_decimals(network, market, decimals);
+    } else {
+        set_cached_market_price_decimals(Network::Mainnet, market, decimals);
+        set_cached_market_price_decimals(Network::Testnet, market, decimals);
+    }
+}
 
 /// Fallback max leverage per market (e.g. BTC 40x, ETH 25x, SOL 20x, HYPE 20x, XAUT 20x, default 20x).
 pub fn fallback_max_leverage(identifier: &str) -> f64 {
@@ -128,96 +186,120 @@ pub fn fallback_price_decimals(identifier: &str) -> usize {
     }
 }
 
-pub fn update_cached_market_names(markets: &[MarketInfo]) {
-    let mut map = HashMap::new();
-    for m in markets {
-        map.insert(m.market_id.to_lowercase(), m.base_asset.clone());
-    }
-    if let Ok(mut guard) = CACHED_MARKET_NAMES.write() {
-        *guard = Some(map);
-    }
+fn insert_market_keys<T: Clone>(map: &mut HashMap<String, T>, market: &MarketInfo, value: T) {
+    map.insert(market.market_id.to_lowercase(), value.clone());
+    map.insert(market.base_asset.to_lowercase(), value.clone());
+    map.insert(market.symbol.to_lowercase(), value.clone());
+    map.insert(market.short_name.to_lowercase(), value);
 }
 
-pub fn update_cached_market_decimals(markets: &[MarketInfo]) {
-    let mut map = HashMap::new();
-    for m in markets {
-        let dec = m.qty_decimals;
-        map.insert(m.market_id.to_lowercase(), dec);
-        map.insert(m.base_asset.to_lowercase(), dec);
-        map.insert(m.symbol.to_lowercase(), dec);
-        map.insert(m.short_name.to_lowercase(), dec);
-    }
-    if let Ok(mut guard) = CACHED_MARKET_DECIMALS.write() {
-        if let Some(ref mut existing) = *guard {
-            for (k, v) in map {
-                existing.insert(k, v);
-            }
-        } else {
-            *guard = Some(map);
+pub fn update_cached_market_names(network: Network, markets: &[MarketInfo]) {
+    with_network_cache_mut(network, |cache| {
+        cache.names.clear();
+        for m in markets {
+            cache
+                .names
+                .insert(m.market_id.to_lowercase(), m.base_asset.clone());
         }
-    }
+    });
 }
 
-pub fn update_cached_market_lot_sizes(markets: &[MarketInfo]) {
-    let mut map = HashMap::new();
-    for m in markets {
-        let lot = m.lot_size;
-        map.insert(m.market_id.to_lowercase(), lot);
-        map.insert(m.base_asset.to_lowercase(), lot);
-        map.insert(m.symbol.to_lowercase(), lot);
-        map.insert(m.short_name.to_lowercase(), lot);
-    }
-    if let Ok(mut guard) = CACHED_MARKET_LOT_SIZES.write() {
-        if let Some(ref mut existing) = *guard {
-            for (k, v) in map {
-                existing.insert(k, v);
-            }
-        } else {
-            *guard = Some(map);
+pub fn update_cached_market_decimals(network: Network, markets: &[MarketInfo]) {
+    with_network_cache_mut(network, |cache| {
+        for m in markets {
+            insert_market_keys(&mut cache.decimals, m, m.qty_decimals);
         }
-    }
+    });
 }
 
-pub fn set_cached_market_decimals(market_id_or_sym: &str, decimals: usize) {
+pub fn update_cached_market_lot_sizes(network: Network, markets: &[MarketInfo]) {
+    with_network_cache_mut(network, |cache| {
+        for m in markets {
+            insert_market_keys(&mut cache.lot_sizes, m, m.lot_size);
+        }
+    });
+}
+
+pub fn set_cached_market_decimals(network: Network, market_id_or_sym: &str, decimals: usize) {
     let key = market_id_or_sym.trim().to_lowercase();
-    if let Ok(mut guard) = CACHED_MARKET_DECIMALS.write() {
-        if let Some(ref mut map) = *guard {
-            map.insert(key, decimals);
-        } else {
-            let mut map = HashMap::new();
-            map.insert(key, decimals);
-            *guard = Some(map);
-        }
-    }
+    with_network_cache_mut(network, |cache| {
+        cache.decimals.insert(key, decimals);
+    });
 }
 
 pub fn get_cached_market_name(market_id: &str) -> Option<String> {
-    if let Ok(guard) = CACHED_MARKET_NAMES.read() {
-        if let Some(ref map) = *guard {
-            if let Some(name) = map.get(&market_id.to_lowercase()) {
-                return Some(name.clone());
+    lookup_across_networks(market_id, |cache, key| cache.names.get(key).cloned())
+}
+
+pub fn get_cached_market_name_on(network: Network, market_id: &str) -> Option<String> {
+    with_network_cache(network, |cache| {
+        cache.names.get(&market_id.to_lowercase()).cloned()
+    })
+    .flatten()
+}
+
+fn lookup_cached_value<T: Copy>(
+    identifier: &str,
+    pick: impl Fn(&NetworkMarketCache) -> &HashMap<String, T>,
+) -> Option<T> {
+    let key = identifier.trim().to_lowercase();
+    if let Some(value) = lookup_across_networks(identifier, |cache, k| pick(cache).get(k).copied()) {
+        return Some(value);
+    }
+    if key.starts_with("0x") {
+        return None;
+    }
+    // Symbol lookups without a network are ambiguous; prefer the identifier as stored
+    // on whichever cache last wrote it only when exactly one network has the key.
+    let guard = NETWORK_MARKET_CACHES.read().ok()?;
+    let caches = guard.as_ref()?;
+    let mut found = None;
+    for cache in caches.values() {
+        if let Some(value) = pick(cache).get(&key).copied() {
+            if found.is_some() {
+                return None;
             }
+            found = Some(value);
         }
     }
-    None
+    found
 }
 
 pub fn get_cached_market_decimals(identifier: &str) -> usize {
-    let key = identifier.trim().to_lowercase();
-    if let Ok(guard) = CACHED_MARKET_DECIMALS.read() {
-        if let Some(ref map) = *guard {
-            if let Some(&dec) = map.get(&key) {
+    get_cached_market_decimals_on_opt(None, identifier)
+}
+
+pub fn get_cached_market_decimals_on(network: Network, identifier: &str) -> usize {
+    get_cached_market_decimals_on_opt(Some(network), identifier)
+}
+
+fn get_cached_market_decimals_on_opt(network: Option<Network>, identifier: &str) -> usize {
+    if let Some(network) = network {
+        if let Some(dec) = with_network_cache(network, |cache| {
+            cache.decimals.get(&identifier.trim().to_lowercase()).copied()
+        })
+        .flatten()
+        {
+            return dec;
+        }
+        if let Some(base_name) = get_cached_market_name_on(network, identifier) {
+            if let Some(dec) = with_network_cache(network, |cache| {
+                cache.decimals.get(&base_name.to_lowercase()).copied()
+            })
+            .flatten()
+            {
                 return dec;
             }
+            return fallback_qty_decimals(&base_name);
         }
+        return fallback_qty_decimals(identifier);
+    }
+    if let Some(dec) = lookup_cached_value(identifier, |cache| &cache.decimals) {
+        return dec;
     }
     if let Some(base_name) = get_cached_market_name(identifier) {
-        if let Ok(guard) = CACHED_MARKET_DECIMALS.read() {
-            if let Some(ref map) = *guard {
-                if let Some(&dec) = map.get(&base_name.to_lowercase()) {
-                    return dec;
-                }
-            }
+        if let Some(dec) = lookup_cached_value(&base_name, |cache| &cache.decimals) {
+            return dec;
         }
         return fallback_qty_decimals(&base_name);
     }
@@ -225,134 +307,165 @@ pub fn get_cached_market_decimals(identifier: &str) -> usize {
 }
 
 pub fn get_cached_market_lot_size(identifier: &str) -> f64 {
-    let key = identifier.trim().to_lowercase();
-    if let Ok(guard) = CACHED_MARKET_LOT_SIZES.read() {
-        if let Some(ref map) = *guard {
-            if let Some(&lot) = map.get(&key) {
+    get_cached_market_lot_size_on_opt(None, identifier)
+}
+
+pub fn get_cached_market_lot_size_on(network: Network, identifier: &str) -> f64 {
+    get_cached_market_lot_size_on_opt(Some(network), identifier)
+}
+
+fn get_cached_market_lot_size_on_opt(network: Option<Network>, identifier: &str) -> f64 {
+    if let Some(network) = network {
+        if let Some(lot) = with_network_cache(network, |cache| {
+            cache.lot_sizes.get(&identifier.trim().to_lowercase()).copied()
+        })
+        .flatten()
+        {
+            return lot;
+        }
+        if let Some(base_name) = get_cached_market_name_on(network, identifier) {
+            if let Some(lot) = with_network_cache(network, |cache| {
+                cache.lot_sizes.get(&base_name.to_lowercase()).copied()
+            })
+            .flatten()
+            {
                 return lot;
             }
+            return fallback_market_lot_size(&base_name);
         }
+        return fallback_market_lot_size(identifier);
+    }
+    if let Some(lot) = lookup_cached_value(identifier, |cache| &cache.lot_sizes) {
+        return lot;
     }
     if let Some(base_name) = get_cached_market_name(identifier) {
-        if let Ok(guard) = CACHED_MARKET_LOT_SIZES.read() {
-            if let Some(ref map) = *guard {
-                if let Some(&lot) = map.get(&base_name.to_lowercase()) {
-                    return lot;
-                }
-            }
+        if let Some(lot) = lookup_cached_value(&base_name, |cache| &cache.lot_sizes) {
+            return lot;
         }
         return fallback_market_lot_size(&base_name);
     }
     fallback_market_lot_size(identifier)
 }
 
-pub fn update_cached_market_price_decimals(markets: &[MarketInfo]) {
-    let mut map = HashMap::new();
-    for m in markets {
-        let dec = m.price_decimals;
-        map.insert(m.market_id.to_lowercase(), dec);
-        map.insert(m.base_asset.to_lowercase(), dec);
-        map.insert(m.symbol.to_lowercase(), dec);
-        map.insert(m.short_name.to_lowercase(), dec);
-    }
-    if let Ok(mut guard) = CACHED_MARKET_PRICE_DECIMALS.write() {
-        if let Some(ref mut existing) = *guard {
-            for (k, v) in map {
-                existing.insert(k, v);
-            }
-        } else {
-            *guard = Some(map);
+pub fn update_cached_market_price_decimals(network: Network, markets: &[MarketInfo]) {
+    with_network_cache_mut(network, |cache| {
+        for m in markets {
+            insert_market_keys(&mut cache.price_decimals, m, m.price_decimals);
         }
-    }
+    });
 }
 
-pub fn set_cached_market_price_decimals(market_id_or_sym: &str, decimals: usize) {
+pub fn set_cached_market_price_decimals(network: Network, market_id_or_sym: &str, decimals: usize) {
     let key = market_id_or_sym.trim().to_lowercase();
-    if let Ok(mut guard) = CACHED_MARKET_PRICE_DECIMALS.write() {
-        if let Some(ref mut map) = *guard {
-            map.insert(key, decimals);
-        } else {
-            let mut map = HashMap::new();
-            map.insert(key, decimals);
-            *guard = Some(map);
-        }
-    }
+    with_network_cache_mut(network, |cache| {
+        cache.price_decimals.insert(key, decimals);
+    });
 }
 
 pub fn get_cached_market_price_decimals(identifier: &str) -> usize {
-    let key = identifier.trim().to_lowercase();
-    if let Ok(guard) = CACHED_MARKET_PRICE_DECIMALS.read() {
-        if let Some(ref map) = *guard {
-            if let Some(&dec) = map.get(&key) {
+    get_cached_market_price_decimals_on_opt(None, identifier)
+}
+
+pub fn get_cached_market_price_decimals_on(network: Network, identifier: &str) -> usize {
+    get_cached_market_price_decimals_on_opt(Some(network), identifier)
+}
+
+fn get_cached_market_price_decimals_on_opt(network: Option<Network>, identifier: &str) -> usize {
+    if let Some(network) = network {
+        if let Some(dec) = with_network_cache(network, |cache| {
+            cache
+                .price_decimals
+                .get(&identifier.trim().to_lowercase())
+                .copied()
+        })
+        .flatten()
+        {
+            return dec;
+        }
+        if let Some(base_name) = get_cached_market_name_on(network, identifier) {
+            if let Some(dec) = with_network_cache(network, |cache| {
+                cache.price_decimals.get(&base_name.to_lowercase()).copied()
+            })
+            .flatten()
+            {
                 return dec;
             }
+            return fallback_price_decimals(&base_name);
         }
+        return fallback_price_decimals(identifier);
+    }
+    if let Some(dec) = lookup_cached_value(identifier, |cache| &cache.price_decimals) {
+        return dec;
     }
     if let Some(base_name) = get_cached_market_name(identifier) {
-        if let Ok(guard) = CACHED_MARKET_PRICE_DECIMALS.read() {
-            if let Some(ref map) = *guard {
-                if let Some(&dec) = map.get(&base_name.to_lowercase()) {
-                    return dec;
-                }
-            }
+        if let Some(dec) = lookup_cached_value(&base_name, |cache| &cache.price_decimals) {
+            return dec;
         }
         return fallback_price_decimals(&base_name);
     }
     fallback_price_decimals(identifier)
 }
 
-pub fn update_cached_market_max_leverage(markets: &[MarketInfo]) {
-    let mut map = HashMap::new();
-    for m in markets {
-        let lev = m.max_leverage;
-        map.insert(m.market_id.to_lowercase(), lev);
-        map.insert(m.base_asset.to_lowercase(), lev);
-        map.insert(m.symbol.to_lowercase(), lev);
-        map.insert(m.short_name.to_lowercase(), lev);
-    }
-    if let Ok(mut guard) = CACHED_MARKET_MAX_LEVERAGE.write() {
-        if let Some(ref mut existing) = *guard {
-            for (k, v) in map {
-                existing.insert(k, v);
-            }
-        } else {
-            *guard = Some(map);
+pub fn update_cached_market_max_leverage(network: Network, markets: &[MarketInfo]) {
+    with_network_cache_mut(network, |cache| {
+        for m in markets {
+            insert_market_keys(&mut cache.max_leverage, m, m.max_leverage);
         }
-    }
+    });
 }
 
-pub fn set_cached_market_max_leverage(market_id_or_sym: &str, max_lev: f64) {
+pub fn set_cached_market_max_leverage(network: Network, market_id_or_sym: &str, max_lev: f64) {
     let key = market_id_or_sym.trim().to_lowercase();
-    if let Ok(mut guard) = CACHED_MARKET_MAX_LEVERAGE.write() {
-        if let Some(ref mut map) = *guard {
-            map.insert(key, max_lev);
-        } else {
-            let mut map = HashMap::new();
-            map.insert(key, max_lev);
-            *guard = Some(map);
-        }
-    }
+    with_network_cache_mut(network, |cache| {
+        cache.max_leverage.insert(key, max_lev);
+    });
 }
 
 pub fn get_cached_market_max_leverage(identifier: &str) -> f64 {
-    let key = identifier.trim().to_lowercase();
-    if let Ok(guard) = CACHED_MARKET_MAX_LEVERAGE.read() {
-        if let Some(ref map) = *guard {
-            if let Some(&lev) = map.get(&key) {
+    get_cached_market_max_leverage_on_opt(None, identifier)
+}
+
+pub fn get_cached_market_max_leverage_on(network: Network, identifier: &str) -> f64 {
+    get_cached_market_max_leverage_on_opt(Some(network), identifier)
+}
+
+fn get_cached_market_max_leverage_on_opt(network: Option<Network>, identifier: &str) -> f64 {
+    if let Some(network) = network {
+        if let Some(lev) = with_network_cache(network, |cache| {
+            cache
+                .max_leverage
+                .get(&identifier.trim().to_lowercase())
+                .copied()
+        })
+        .flatten()
+        {
+            if lev > 0.0 {
+                return lev;
+            }
+        }
+        if let Some(base_name) = get_cached_market_name_on(network, identifier) {
+            if let Some(lev) = with_network_cache(network, |cache| {
+                cache.max_leverage.get(&base_name.to_lowercase()).copied()
+            })
+            .flatten()
+            {
                 if lev > 0.0 {
                     return lev;
                 }
             }
+            return fallback_max_leverage(&base_name);
+        }
+        return fallback_max_leverage(identifier);
+    }
+    if let Some(lev) = lookup_cached_value(identifier, |cache| &cache.max_leverage) {
+        if lev > 0.0 {
+            return lev;
         }
     }
     if let Some(base_name) = get_cached_market_name(identifier) {
-        if let Ok(guard) = CACHED_MARKET_MAX_LEVERAGE.read() {
-            if let Some(ref map) = *guard {
-                if let Some(&lev) = map.get(&base_name.to_lowercase()) {
-                    if lev > 0.0 {
-                        return lev;
-                    }
-                }
+        if let Some(lev) = lookup_cached_value(&base_name, |cache| &cache.max_leverage) {
+            if lev > 0.0 {
+                return lev;
             }
         }
         return fallback_max_leverage(&base_name);
@@ -772,7 +885,7 @@ pub fn next_fewer_decimal_qty(
     if let Ok(val) = current_qty.parse::<f64>() {
         let (formatted, floored) = floor_qty_to_decimals(val, new_decimals);
         if floored > 0.0 {
-            set_cached_market_decimals(market, new_decimals);
+            set_cached_market_decimals_for_market(market, new_decimals);
             return Some((formatted, new_decimals));
         }
     }
@@ -831,7 +944,7 @@ pub fn next_fewer_decimal_price(
     let cleaned = price.trim().replace('$', "").replace(',', "");
     if let Ok(val) = cleaned.parse::<f64>() {
         let (formatted, _) = round_price_to_decimals(val, new_decimals);
-        set_cached_market_price_decimals(market, new_decimals);
+        set_cached_market_price_decimals_for_market(market, new_decimals);
         return Some((formatted, new_decimals));
     }
     None
@@ -922,9 +1035,29 @@ pub struct MarketsCache {
 }
 
 pub fn fallback_markets() -> Vec<MarketInfo> {
+    fallback_markets_for(Network::Mainnet)
+}
+
+pub fn fallback_markets_for(network: Network) -> Vec<MarketInfo> {
+    let (btc, eth, sol, hype, xaut) = match network {
+        Network::Mainnet => (
+            BTC_MARKET,
+            ETH_MARKET,
+            SOL_MARKET,
+            HYPE_MARKET,
+            XAUT_MARKET,
+        ),
+        Network::Testnet => (
+            "0x51e45da81aaffae5db3640e45afbf1b2974a35276be17f33785696c59ba02f98",
+            "0x8a361002605ed1ec71aca5b6821971fd40833230c0e5732ab9ea4dc8a094f980",
+            "0x7632902479028155d47c543ef04db03962971989173ffc1be52f2e072b4191ba",
+            "0x7f35d2da0963c69025d55beac642343914e4d4fa117be20d72e1181c7a434234",
+            "0xfb2987a9251120143063b9ffaa9724b22a6d2dda66b7d6902440591d95da9a43",
+        ),
+    };
     vec![
         MarketInfo {
-            market_id: BTC_MARKET.to_string(),
+            market_id: btc.to_string(),
             symbol: "BTC-USDT".into(),
             base_asset: "BTC".into(),
             quote_asset: "USDT".into(),
@@ -948,7 +1081,7 @@ pub fn fallback_markets() -> Vec<MarketInfo> {
             trading_bound: DEFAULT_TRADING_BOUND,
         },
         MarketInfo {
-            market_id: ETH_MARKET.to_string(),
+            market_id: eth.to_string(),
             symbol: "ETH-USDT".into(),
             base_asset: "ETH".into(),
             quote_asset: "USDT".into(),
@@ -972,7 +1105,7 @@ pub fn fallback_markets() -> Vec<MarketInfo> {
             trading_bound: DEFAULT_TRADING_BOUND,
         },
         MarketInfo {
-            market_id: SOL_MARKET.to_string(),
+            market_id: sol.to_string(),
             symbol: "SOL-USDT".into(),
             base_asset: "SOL".into(),
             quote_asset: "USDT".into(),
@@ -996,7 +1129,7 @@ pub fn fallback_markets() -> Vec<MarketInfo> {
             trading_bound: DEFAULT_TRADING_BOUND,
         },
         MarketInfo {
-            market_id: HYPE_MARKET.to_string(),
+            market_id: hype.to_string(),
             symbol: "HYPE-USDT".into(),
             base_asset: "HYPE".into(),
             quote_asset: "USDT".into(),
@@ -1020,7 +1153,7 @@ pub fn fallback_markets() -> Vec<MarketInfo> {
             trading_bound: DEFAULT_TRADING_BOUND,
         },
         MarketInfo {
-            market_id: XAUT_MARKET.to_string(),
+            market_id: xaut.to_string(),
             symbol: "XAUT-USDT".into(),
             base_asset: "XAUT".into(),
             quote_asset: "USDT".into(),
@@ -1573,20 +1706,34 @@ pub struct TradingClient {
 impl TradingClient {
     /// Build a new `TradingClient` from the loaded config.
     pub async fn new(cfg: &Config) -> BotResult<Self> {
-        let signer: Signer = cfg.private_key.as_str().into();
-        let client = match cfg.network {
+        Self::for_network(cfg, cfg.network, cfg.account_id.clone()).await
+    }
+
+    /// Build a trading client bound to one Real.xyz network and admin fallback account.
+    pub async fn for_network(cfg: &Config, network: Network, account_id: String) -> BotResult<Self> {
+        let mut local = cfg.clone();
+        local.network = network;
+        local.account_id = account_id;
+        let signer: Signer = local.private_key.as_str().into();
+        let client = match network {
             Network::Testnet => SigningClient::new_testnet(signer),
             Network::Mainnet => SigningClient::new_mainnet(signer),
         }
         .map_err(|e| BotError::Trading(format!("Failed to build SigningClient: {e}")))?;
 
-        info!("SigningClient created for {:?} network", cfg.network);
-        let initial_markets = fallback_markets();
-        update_cached_market_names(&initial_markets);
-        update_cached_market_decimals(&initial_markets);
-        update_cached_market_lot_sizes(&initial_markets);
-        update_cached_market_price_decimals(&initial_markets);
-        update_cached_market_max_leverage(&initial_markets);
+        info!(
+            network = %network,
+            matching = network.matching_url(),
+            indexer = network.indexer_url(),
+            chain_id = network.chain_id(),
+            "SigningClient created"
+        );
+        let initial_markets = fallback_markets_for(network);
+        update_cached_market_names(network, &initial_markets);
+        update_cached_market_decimals(network, &initial_markets);
+        update_cached_market_lot_sizes(network, &initial_markets);
+        update_cached_market_price_decimals(network, &initial_markets);
+        update_cached_market_max_leverage(network, &initial_markets);
 
         let http = reqwest::Client::builder()
             .timeout(Duration::from_secs(6))
@@ -1597,7 +1744,7 @@ impl TradingClient {
 
         Ok(Self {
             client: Arc::new(Mutex::new(client)),
-            config: Arc::new(cfg.clone()),
+            config: Arc::new(local),
             http,
             indexer_account_id: Arc::new(RwLock::new(None)),
             markets_cache: Arc::new(std::sync::RwLock::new(MarketsCache {
@@ -1612,24 +1759,24 @@ impl TradingClient {
     }
 
     pub fn get_market_qty_decimals(&self, market_id_or_sym: &str) -> usize {
-        get_cached_market_decimals(market_id_or_sym)
+        get_cached_market_decimals_on(self.config.network, market_id_or_sym)
     }
 
     pub fn set_market_qty_decimals(&self, market_id_or_sym: &str, decimals: usize) {
-        set_cached_market_decimals(market_id_or_sym, decimals);
+        set_cached_market_decimals(self.config.network, market_id_or_sym, decimals);
     }
 
     /// Retrieve maximum allowed leverage for a market synchronously from cache.
     pub fn get_market_max_leverage(&self, market_id_or_sym: &str) -> f64 {
-        get_cached_market_max_leverage(market_id_or_sym)
+        get_cached_market_max_leverage_on(self.config.network, market_id_or_sym)
     }
 
     /// Retrieve maximum allowed leverage for a market asynchronously, refreshing from indexer if needed.
     pub async fn get_market_max_leverage_async(&self, market_id_or_sym: &str) -> f64 {
-        let cached = get_cached_market_max_leverage(market_id_or_sym);
+        let cached = get_cached_market_max_leverage_on(self.config.network, market_id_or_sym);
         if cached == 20.0 {
             let _ = self.get_markets().await;
-            get_cached_market_max_leverage(market_id_or_sym)
+            get_cached_market_max_leverage_on(self.config.network, market_id_or_sym)
         } else {
             cached
         }
@@ -1984,11 +2131,11 @@ impl TradingClient {
                     count = fresh_markets.len(),
                     "Refreshed markets list from Real.xyz indexer"
                 );
-                update_cached_market_names(&fresh_markets);
-                update_cached_market_decimals(&fresh_markets);
-                update_cached_market_lot_sizes(&fresh_markets);
-                update_cached_market_price_decimals(&fresh_markets);
-                update_cached_market_max_leverage(&fresh_markets);
+                update_cached_market_names(self.config.network, &fresh_markets);
+                update_cached_market_decimals(self.config.network, &fresh_markets);
+                update_cached_market_lot_sizes(self.config.network, &fresh_markets);
+                update_cached_market_price_decimals(self.config.network, &fresh_markets);
+                update_cached_market_max_leverage(self.config.network, &fresh_markets);
                 if let Ok(mut guard) = self.markets_cache.write() {
                     guard.markets = fresh_markets.clone();
                     guard.last_updated_secs = now;
@@ -2002,7 +2149,7 @@ impl TradingClient {
                         return guard.markets.clone();
                     }
                 }
-                fallback_markets()
+                fallback_markets_for(self.config.network)
             }
         }
     }
@@ -2014,7 +2161,7 @@ impl TradingClient {
                 return guard.markets.clone();
             }
         }
-        fallback_markets()
+        fallback_markets_for(self.config.network)
     }
 
     /// Resolve market by short name (btc, eth, sol, hype), symbol (BTC-USDT), or 0x ID.
@@ -2037,16 +2184,16 @@ impl TradingClient {
             }
         }
 
-        // Static fallbacks for resilience
-        match input_lower.as_str() {
-            "btc" | "btc-usdt" | "btcusdt" => Some(BTC_MARKET.to_string()),
-            "eth" | "eth-usdt" | "ethusdt" => Some(ETH_MARKET.to_string()),
-            "sol" | "sol-usdt" | "solusdt" => Some(SOL_MARKET.to_string()),
-            "hype" | "hype-usdt" | "hypeusdt" => Some(
-                "0x7fa781f5e1d1da7165cf96e5a6898235f55f2d812dd429d3feed69ff776dfa70".to_string(),
-            ),
-            _ => None,
+        // Static fallbacks for resilience, using this client's network IDs.
+        for m in fallback_markets_for(self.config.network) {
+            if m.short_name == input_lower
+                || m.base_asset.eq_ignore_ascii_case(trimmed)
+                || m.symbol.eq_ignore_ascii_case(trimmed)
+            {
+                return Some(m.market_id);
+            }
         }
+        None
     }
 
     /// Alias for `resolve_market`.
@@ -2056,7 +2203,9 @@ impl TradingClient {
 
     /// Resolve a market ID to its display asset name (e.g. "BTC", "ETH", "SOL", "HYPE").
     pub fn get_market_name(&self, market_id: &str) -> String {
-        if let Some(name) = get_cached_market_name(market_id) {
+        if let Some(name) = get_cached_market_name_on(self.config.network, market_id)
+            .or_else(|| get_cached_market_name(market_id))
+        {
             return name;
         }
 
@@ -2067,17 +2216,12 @@ impl TradingClient {
             }
         }
 
-        if market_id.eq_ignore_ascii_case(BTC_MARKET) {
-            "BTC".into()
-        } else if market_id.eq_ignore_ascii_case(ETH_MARKET) {
-            "ETH".into()
-        } else if market_id.eq_ignore_ascii_case(SOL_MARKET) {
-            "SOL".into()
-        } else if market_id.eq_ignore_ascii_case(
-            "0x7fa781f5e1d1da7165cf96e5a6898235f55f2d812dd429d3feed69ff776dfa70",
-        ) {
-            "HYPE".into()
-        } else if market_id.len() > 10 {
+        for m in fallback_markets_for(self.config.network) {
+            if m.market_id.eq_ignore_ascii_case(market_id) {
+                return m.base_asset;
+            }
+        }
+        if market_id.len() > 10 {
             format!("{}…{}", &market_id[..6], &market_id[market_id.len() - 4..])
         } else {
             market_id.to_string()
@@ -2846,15 +2990,35 @@ impl TradingClient {
         Ok(list)
     }
 
-    /// Calculate total trading volume aggregated across all registered bot users.
+    /// Calculate total trading volume aggregated across all registered bot users
+    /// on this client's network.
     pub async fn get_all_users_volume(&self, users: &[crate::users::StoredUser]) -> BotResult<f64> {
         let mut total = 0.0;
         for u in users {
-            if let Ok(vol) = self
-                .get_user_volume(&u.account_id, u.indexer_account_id.as_deref())
-                .await
-            {
-                total += vol.total;
+            let mut user = u.clone();
+            if let Some(slot) = user.account_slot(self.config.network) {
+                if let Ok(vol) = self
+                    .get_user_volume(&slot.account_id, slot.indexer_account_id.as_deref())
+                    .await
+                {
+                    total += vol.total;
+                }
+                continue;
+            }
+            if let Some(lookup) = self.lookup_account_by_address(&user.address).await {
+                user.set_network_account(
+                    self.config.network,
+                    crate::users::NetworkAccount::from_lookup(
+                        lookup.account_id.clone(),
+                        lookup.trading_account_object_id,
+                    ),
+                );
+                if let Ok(vol) = self
+                    .get_user_volume(&lookup.account_id, Some(&lookup.account_id))
+                    .await
+                {
+                    total += vol.total;
+                }
             }
         }
         Ok(total)
@@ -3172,7 +3336,7 @@ impl TradingClient {
             let max_lev = if m.max_leverage > 0.0 {
                 m.max_leverage
             } else {
-                get_cached_market_max_leverage(market)
+                get_cached_market_max_leverage_on(self.config.network, market)
             };
             MarketRiskParams {
                 imr: if m.imr > 0.0 {
@@ -3193,20 +3357,20 @@ impl TradingClient {
                 lot_size: if m.lot_size > 0.0 {
                     m.lot_size
                 } else {
-                    get_cached_market_lot_size(market)
+                    get_cached_market_lot_size_on(self.config.network, market)
                 },
                 qty_decimals: m.qty_decimals,
                 price_decimals: m.price_decimals,
             }
         } else {
-            let max_lev = get_cached_market_max_leverage(market).max(1.0);
+            let max_lev = get_cached_market_max_leverage_on(self.config.network, market).max(1.0);
             MarketRiskParams {
                 imr: 1.0 / max_lev,
                 taker_fee: DEFAULT_TAKER_FEE,
                 trading_bound: DEFAULT_TRADING_BOUND,
-                lot_size: get_cached_market_lot_size(market),
-                qty_decimals: get_cached_market_decimals(market),
-                price_decimals: get_cached_market_price_decimals(market),
+                lot_size: get_cached_market_lot_size_on(self.config.network, market),
+                qty_decimals: get_cached_market_decimals_on(self.config.network, market),
+                price_decimals: get_cached_market_price_decimals_on(self.config.network, market),
             }
         }
     }
@@ -3557,7 +3721,7 @@ impl TradingClient {
         mut protective: Option<String>,
     ) -> BotResult<OrderResult> {
         let (clean_qty, decimals, _) = sanitize_order_quantity_for_market(market, quantity);
-        let price_decimals = get_cached_market_price_decimals(market);
+        let price_decimals = get_cached_market_price_decimals_on(self.config.network, market);
         let side = if is_buy {
             "Buy (Market)"
         } else {
@@ -5269,7 +5433,7 @@ impl TradingClient {
         }
 
         for receipt in &report.receipts {
-            if let Report::CancelOrderReport { orders } = receipt {
+            if let Report::CancelOrderReport { orders, .. } = receipt {
                 let ids: Vec<String> = orders.order_ids.iter().map(|id| id.to_string()).collect();
                 let count = ids.len();
                 return CancelResult {
@@ -5286,6 +5450,116 @@ impl TradingClient {
             count: 0,
         }
     }
+}
+
+/// Holds one `TradingClient` per Real.xyz network so a single bot process can
+/// serve Mainnet and Testnet without mixing markets, accounts, or orders.
+#[derive(Clone)]
+pub struct TradingHub {
+    mainnet: TradingClient,
+    testnet: TradingClient,
+}
+
+impl TradingHub {
+    /// Build signing clients for both networks. Market preload failures are non-fatal.
+    pub async fn new(cfg: &Config) -> BotResult<Self> {
+        let admin_address = derive_address_from_key(&cfg.private_key).ok();
+        let mainnet_explicit = if cfg.network == Network::Mainnet {
+            Some(cfg.account_id.clone())
+        } else {
+            None
+        };
+        let testnet_explicit = cfg.testnet_account_id.clone().or_else(|| {
+            if cfg.network == Network::Testnet {
+                Some(cfg.account_id.clone())
+            } else {
+                None
+            }
+        });
+        let mainnet_account = resolve_admin_account_id(
+            Network::Mainnet,
+            mainnet_explicit,
+            admin_address.as_deref(),
+        )
+        .await
+        .unwrap_or_else(|| admin_address.clone().unwrap_or_default());
+        let testnet_account = resolve_admin_account_id(
+            Network::Testnet,
+            testnet_explicit,
+            admin_address.as_deref(),
+        )
+        .await
+        .unwrap_or_else(|| admin_address.clone().unwrap_or_default());
+
+        let mainnet = TradingClient::for_network(cfg, Network::Mainnet, mainnet_account).await?;
+        let testnet = TradingClient::for_network(cfg, Network::Testnet, testnet_account).await?;
+        Ok(Self { mainnet, testnet })
+    }
+
+    pub fn client(&self, network: Network) -> &TradingClient {
+        match network {
+            Network::Mainnet => &self.mainnet,
+            Network::Testnet => &self.testnet,
+        }
+    }
+
+    pub async fn preload_markets(&self) {
+        let (main_markets, test_markets) =
+            tokio::join!(self.mainnet.get_markets(), self.testnet.get_markets());
+        info!(
+            mainnet = main_markets.len(),
+            testnet = test_markets.len(),
+            "Preloaded live markets from both Real.xyz indexers"
+        );
+    }
+}
+
+async fn resolve_admin_account_id(
+    network: Network,
+    explicit: Option<String>,
+    admin_address: Option<&str>,
+) -> Option<String> {
+    if let Some(id) = explicit.filter(|s| !s.trim().is_empty()) {
+        return Some(id);
+    }
+
+    let address = admin_address?;
+    let url = format!(
+        "{}/api/v1/accounts?f[address]={}",
+        network.indexer_url(),
+        address
+    );
+    let http = reqwest::Client::builder()
+        .timeout(Duration::from_secs(6))
+        .build()
+        .ok()?;
+    let resp = http.get(&url).send().await.ok()?;
+    let val = resp.json::<serde_json::Value>().await.ok()?;
+    let list = val
+        .get("data")
+        .and_then(|d| d.as_array())
+        .or_else(|| val.as_array())?;
+    for item in list {
+        if let (Some(addr), Some(id)) = (
+            item.get("address").and_then(|a| a.as_str()),
+            item.get("id").and_then(|i| i.as_str()),
+        ) {
+            if addr.eq_ignore_ascii_case(address) {
+                info!(
+                    network = %network,
+                    account_id = %id,
+                    "Resolved admin account on network"
+                );
+                return Some(id.to_string());
+            }
+        }
+    }
+    warn!(
+        network = %network,
+        address,
+        "Admin wallet has no Real.xyz account on this network yet"
+    );
+    None
 }
 
 // Symmetrical trading parity: admin place_market_* and per-user place_user_market_*
@@ -5574,5 +5848,39 @@ mod tests {
         let (qty, value) = step_down_qty("0.0033", 4).unwrap();
         assert_eq!(qty, "0.0032");
         assert!((value - 0.0032).abs() < 1e-12);
+    }
+
+    #[test]
+    fn fallback_market_ids_differ_across_networks() {
+        let mainnet = fallback_markets_for(Network::Mainnet);
+        let testnet = fallback_markets_for(Network::Testnet);
+        let main_btc = mainnet.iter().find(|m| m.short_name == "btc").unwrap();
+        let test_btc = testnet.iter().find(|m| m.short_name == "btc").unwrap();
+        assert_ne!(main_btc.market_id, test_btc.market_id);
+        assert_eq!(main_btc.market_id, BTC_MARKET);
+    }
+
+    #[test]
+    fn network_market_caches_do_not_overwrite_each_other() {
+        let mainnet = fallback_markets_for(Network::Mainnet);
+        let testnet = fallback_markets_for(Network::Testnet);
+        update_cached_market_names(Network::Mainnet, &mainnet);
+        update_cached_market_decimals(Network::Mainnet, &mainnet);
+        update_cached_market_names(Network::Testnet, &testnet);
+        update_cached_market_decimals(Network::Testnet, &testnet);
+
+        let main_btc = &mainnet[0].market_id;
+        let test_btc = testnet
+            .iter()
+            .find(|m| m.short_name == "btc")
+            .unwrap()
+            .market_id
+            .clone();
+        assert_eq!(get_cached_market_name(main_btc).as_deref(), Some("BTC"));
+        assert_eq!(get_cached_market_name(&test_btc).as_deref(), Some("BTC"));
+        assert_eq!(get_cached_market_decimals_on(Network::Mainnet, "btc"), 4);
+        assert_eq!(get_cached_market_decimals_on(Network::Testnet, "btc"), 4);
+        assert_eq!(get_cached_market_decimals(main_btc), 4);
+        assert_eq!(get_cached_market_decimals(&test_btc), 4);
     }
 }

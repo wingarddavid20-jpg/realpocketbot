@@ -27,6 +27,9 @@ pub struct PriceAlert {
     pub trigger_above: bool,
     pub created_at: i64,
     pub triggered: bool,
+    /// Network this alert was created on. Absent on legacy alerts.
+    #[serde(default)]
+    pub network: Option<String>,
 }
 
 /// Thread-safe in-memory cache backed by a JSON file on disk.

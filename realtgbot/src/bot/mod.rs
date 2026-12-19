@@ -10,7 +10,7 @@ pub mod state;
 
 pub use state::BotState;
 
-use crate::{config::Config, trading::TradingClient};
+use crate::{config::Config, trading::TradingHub};
 use teloxide::{
     dispatching::UpdateFilterExt,
     dptree,
@@ -21,7 +21,7 @@ use teloxide::{
 use tracing::info;
 
 /// Start the bot and block until a shutdown signal is received.
-pub async fn run(cfg: Config, trading: TradingClient) -> anyhow::Result<()> {
+pub async fn run(cfg: Config, trading: TradingHub) -> anyhow::Result<()> {
     let bot = Bot::new(&cfg.telegram_token);
 
     // Register all commands with Telegram so they show in the menu
@@ -35,12 +35,20 @@ pub async fn run(cfg: Config, trading: TradingClient) -> anyhow::Result<()> {
     info!(data_dir = %data_dir, "Persistent storage directory configured");
     let users_path = format!("{data_dir}/users.json");
     let alerts_path = format!("{data_dir}/alerts.json");
+    let prefs_path = format!("{data_dir}/network_prefs.json");
 
     let users = std::sync::Arc::new(crate::users::UserStore::new(users_path));
     let alerts = std::sync::Arc::new(crate::alerts::AlertStore::new(alerts_path));
+    let network_prefs = std::sync::Arc::new(crate::users::NetworkPrefStore::new(prefs_path));
 
     // Shared application state threaded through every handler
-    let state = std::sync::Arc::new(state::BotState::new(cfg, trading, users, alerts));
+    let state = std::sync::Arc::new(state::BotState::new(
+        cfg,
+        trading,
+        users,
+        alerts,
+        network_prefs,
+    ));
 
     // Spawn background price alert checker
     let alert_checker_bot = bot.clone();

@@ -14,15 +14,37 @@ use tracing::{error, info, warn};
 
 use super::{
     commands::Command,
-    state::{BotState, PendingTrade, TradeDirection, TradeStep},
+    state::{
+        ActiveAccount, BotState, PendingTrade, TradeDirection, TradeStep,
+    },
 };
+use crate::config::Network;
 use crate::error::BotError;
+use crate::users::StoredUser;
 
 // ─── Inline Keyboards ────────────────────────────────────────────────────────
 
-pub fn main_menu_keyboard(is_connected: bool) -> InlineKeyboardMarkup {
+fn network_toggle_row(network: Network) -> Vec<InlineKeyboardButton> {
+    let main_label = if network == Network::Mainnet {
+        "✓ 🟢 Mainnet"
+    } else {
+        "🟢 Mainnet"
+    };
+    let test_label = if network == Network::Testnet {
+        "✓ 🧪 Testnet"
+    } else {
+        "🧪 Testnet"
+    };
+    vec![
+        InlineKeyboardButton::callback(main_label, "network:mainnet"),
+        InlineKeyboardButton::callback(test_label, "network:testnet"),
+    ]
+}
+
+pub fn main_menu_keyboard(is_connected: bool, network: Network) -> InlineKeyboardMarkup {
     if is_connected {
         InlineKeyboardMarkup::new(vec![
+            network_toggle_row(network),
             vec![
                 InlineKeyboardButton::callback("📍 Positions", "action:positions"),
                 InlineKeyboardButton::callback("📋 Orders", "action:orders"),
@@ -42,6 +64,7 @@ pub fn main_menu_keyboard(is_connected: bool) -> InlineKeyboardMarkup {
         ])
     } else {
         InlineKeyboardMarkup::new(vec![
+            network_toggle_row(network),
             vec![InlineKeyboardButton::callback(
                 "🔗 Connect Wallet",
                 "action:connect",
@@ -52,6 +75,13 @@ pub fn main_menu_keyboard(is_connected: bool) -> InlineKeyboardMarkup {
             ],
         ])
     }
+}
+
+pub fn network_keyboard(network: Network) -> InlineKeyboardMarkup {
+    InlineKeyboardMarkup::new(vec![
+        network_toggle_row(network),
+        vec![InlineKeyboardButton::callback("⬅️ Back to Menu", "menu:main")],
+    ])
 }
 
 pub fn connect_prompt_keyboard() -> InlineKeyboardMarkup {
@@ -305,6 +335,63 @@ pub fn back_to_main_keyboard() -> InlineKeyboardMarkup {
     )]])
 }
 
+
+async fn user_network(state: &BotState, user_id: u64) -> Network {
+    state.network_for(user_id).await
+}
+
+async fn user_trading(state: &BotState, user_id: u64) -> crate::trading::TradingClient {
+    state.client_for_user(user_id).await
+}
+
+async fn menu_keyboard_for(state: &BotState, user_id: u64, is_connected: bool) -> InlineKeyboardMarkup {
+    main_menu_keyboard(is_connected, user_network(state, user_id).await)
+}
+
+fn network_header(network: Network) -> String {
+    format!("{}\n", network.badge())
+}
+
+fn trading_admin_account_id(state: &BotState, network: Network) -> String {
+    if network == Network::Mainnet && state.config.network == Network::Mainnet {
+        state.config.account_id.clone()
+    } else if network == Network::Testnet {
+        state
+            .config
+            .testnet_account_id
+            .clone()
+            .unwrap_or_else(|| state.config.account_id.clone())
+    } else {
+        state.config.account_id.clone()
+    }
+}
+
+async fn load_active_account(
+    bot: &Bot,
+    chat_id: ChatId,
+    message_id: Option<MessageId>,
+    user_id: u64,
+    state: &BotState,
+) -> ResponseResult<Option<(StoredUser, ActiveAccount, crate::trading::TradingClient)>> {
+    let user = match state.hydrated_user(user_id).await {
+        Some(u) => u,
+        None => {
+            show_not_connected_notice(bot, chat_id, message_id).await?;
+            return Ok(None);
+        }
+    };
+    match state.active_account(user_id).await {
+        Ok(active) => {
+            let trading = state.client(active.network).clone();
+            Ok(Some((user, active, trading)))
+        }
+        Err(msg) => {
+            edit_or_send(bot, chat_id, message_id, &msg, back_to_main_keyboard()).await?;
+            Ok(None)
+        }
+    }
+}
+
 // ─── Edit or Send Helper ──────────────────────────────────────────────────────
 
 async fn edit_or_send(
@@ -408,6 +495,7 @@ pub async fn handle_command(
         Command::History => Box::pin(cmd_history(&bot, chat_id, user_id, &state)).await,
         Command::Admin => Box::pin(cmd_admin(&bot, chat_id, user_id, &state)).await,
         Command::Cancel => Box::pin(cmd_cancel(&bot, chat_id)).await,
+        Command::Network(args) => Box::pin(cmd_network(&bot, chat_id, user_id, &state, &args)).await,
     };
 
     if let Err(ref e) = result {
@@ -460,7 +548,7 @@ pub async fn handle_message(bot: Bot, msg: Message, state: Arc<BotState>) -> Res
                 chat_id,
                 "❓ Tap a button below or send /start to open the menu:",
             )
-            .reply_markup(main_menu_keyboard(is_connected))
+            .reply_markup(menu_keyboard_for(&state, user_id, is_connected).await)
             .await?;
             Ok(())
         }
@@ -489,7 +577,23 @@ pub async fn handle_callback(
 
     info!(callback_data = data, user_id, "Received callback query");
 
-    if data == "menu:main" {
+    if let Some(net) = data.strip_prefix("network:") {
+        if let Some(network) = Network::parse(net) {
+            state.set_network_for(user_id, network).await;
+            state.clear_session(chat_id).await;
+            Box::pin(show_main_menu(
+                &bot,
+                chat_id,
+                Some(message_id),
+                user_id,
+                &state,
+            ))
+            .await?;
+        }
+        return Ok(());
+    } else if data == "action:network" {
+        Box::pin(cmd_network(&bot, chat_id, user_id, &state, "")).await?;
+    } else if data == "menu:main" {
         state.clear_session(chat_id).await;
         Box::pin(show_main_menu(
             &bot,
@@ -504,12 +608,13 @@ pub async fn handle_callback(
     } else if data == "action:disconnect" {
         Box::pin(cmd_disconnect(&bot, chat_id, user_id, &state)).await?;
     } else if data == "menu:markets" {
-        Box::pin(show_markets_menu(&bot, chat_id, Some(message_id), &state)).await?;
+        Box::pin(show_markets_menu(&bot, chat_id, Some(message_id), user_id, &state)).await?;
     } else if let Some(sym) = data.strip_prefix("market:") {
         Box::pin(show_market_actions_menu(
             &bot,
             chat_id,
             Some(message_id),
+            user_id,
             sym,
             &state,
         ))
@@ -573,6 +678,7 @@ pub async fn handle_callback(
                 &bot,
                 chat_id,
                 Some(message_id),
+                user_id,
                 sym,
                 &state,
             ))
@@ -651,6 +757,7 @@ pub async fn handle_callback(
             &bot,
             chat_id,
             Some(message_id),
+            user_id,
             &state,
         ))
         .await?;
@@ -668,6 +775,7 @@ pub async fn handle_callback(
             &bot,
             chat_id,
             Some(message_id),
+            user_id,
             &state,
             sym,
         ))
@@ -724,8 +832,8 @@ async fn show_main_menu(
     user_id: u64,
     state: &BotState,
 ) -> ResponseResult<()> {
-    let network_str = state.config.network.to_string();
-    let maybe_user = state.users.get_user(user_id).await;
+    let network = state.network_for(user_id).await;
+    let maybe_user = state.hydrated_user(user_id).await;
 
     let (status_line, is_connected) = match maybe_user {
         Some(ref u) => {
@@ -734,8 +842,16 @@ async fn show_main_menu(
             } else {
                 u.address.clone()
             };
+            let account_line = match u.account_slot(network) {
+                Some(slot) => format!("Account ID: `{}`", slot.account_id),
+                None => format!(
+                    "Account: *not created on {} yet* — create one at {}",
+                    network.display_name(),
+                    network.app_url()
+                ),
+            };
             (
-                format!("🟢 Connected: `{short}`\nAccount ID: `{}`", u.account_id),
+                format!("🟢 Connected: `{short}`\n{account_line}"),
                 true,
             )
         }
@@ -748,17 +864,17 @@ async fn show_main_menu(
     let text = format!(
         "💼 *Pocket Real*\n\
          _Fast & Secure Perp Trading on Real.xyz_\n\n\
-         Network: `{}`\n\
+         Network: *{}*\n\
          {}\n\n\
          Select an option below:",
-        network_str, status_line
+        network.badge(), status_line
     );
     edit_or_send(
         bot,
         chat_id,
         message_id,
         &text,
-        main_menu_keyboard(is_connected),
+        menu_keyboard_for(state, user_id, is_connected).await,
     )
     .await
 }
@@ -767,28 +883,36 @@ async fn show_markets_menu(
     bot: &Bot,
     chat_id: ChatId,
     message_id: Option<MessageId>,
+    user_id: u64,
     state: &BotState,
 ) -> ResponseResult<()> {
+    let network = state.network_for(user_id).await;
+    let trading = state.client(network).clone();
     send_typing(bot, chat_id).await;
-    let markets = state.trading.get_markets().await;
-    let text = "📊 *Markets*\n\nSelect an asset to trade:";
-    edit_or_send(bot, chat_id, message_id, text, markets_keyboard(&markets)).await
+    let markets = trading.get_markets().await;
+    let text = format!(
+        "{}📊 *Markets*\n\nSelect an asset to trade:",
+        network_header(network)
+    );
+    edit_or_send(bot, chat_id, message_id, &text, markets_keyboard(&markets)).await
 }
 
 async fn show_market_actions_menu(
     bot: &Bot,
     chat_id: ChatId,
     message_id: Option<MessageId>,
+    user_id: u64,
     symbol: &str,
     state: &BotState,
 ) -> ResponseResult<()> {
+    let network = state.network_for(user_id).await;
+    let trading = state.client(network).clone();
     let sym_upper = symbol.to_uppercase();
     let icon = asset_icon(&sym_upper);
 
-    let market_id = state
-        .resolve_market(symbol)
+    let market_id = state.resolve_market_on(network, symbol)
         .unwrap_or_else(|| sym_upper.clone());
-    let stats_res = state.trading.get_market_stats(&market_id).await;
+    let stats_res = trading.get_market_stats(&market_id).await;
 
     let stats_text = match stats_res {
         Ok(s) => {
@@ -835,9 +959,10 @@ async fn show_market_actions_menu(
     };
 
     let text = format!(
-        "{icon} *{sym_upper} / USDT Perpetual*\n\n\
+        "{}{icon} *{sym_upper} / USDT Perpetual*\n\n\
          {}\n\
          Select an action for *{sym_upper}*:",
+        network_header(network),
         stats_text
     );
     edit_or_send(
@@ -875,11 +1000,13 @@ async fn prompt_custom_close_percentage(
     bot: &Bot,
     chat_id: ChatId,
     message_id: Option<MessageId>,
+    user_id: u64,
     symbol: &str,
     state: &BotState,
 ) -> ResponseResult<()> {
-    let market_id = state
-        .resolve_market(symbol)
+    let network = state.network_for(user_id).await;
+    let trading = state.client(network).clone();
+    let market_id = state.resolve_market_on(network, symbol)
         .unwrap_or_else(|| symbol.to_string());
     let sym_upper = BotState::market_name(&market_id);
 
@@ -926,16 +1053,15 @@ async fn show_balance_view(
     user_id: u64,
     state: &BotState,
 ) -> ResponseResult<()> {
-    let user_opt = state.users.get_user(user_id).await;
-    let (account_id, indexer_id) = match user_opt {
-        Some(ref u) => (u.account_id.clone(), u.indexer_account_id.clone()),
-        None => {
-            return show_not_connected_notice(bot, chat_id, message_id).await;
-        }
+    let Some((_user, active, trading)) =
+        load_active_account(bot, chat_id, message_id, user_id, state).await?
+    else {
+        return Ok(());
     };
+    let account_id = active.account_id.clone();
+    let indexer_id = active.indexer_account_id.clone();
 
-    match state
-        .trading
+    match trading
         .get_user_balance(&account_id, indexer_id.as_deref())
         .await
     {
@@ -950,9 +1076,10 @@ async fn show_balance_view(
                 String::new()
             };
             let text = format!(
-                "💰 *Balance*\n\n\
+                "{}💰 *Balance*\n\n\
                  • Total Equity: *${}*\n\
                  • Available Margin: *${}*{locked_line}",
+                network_header(active.network),
                 format_usd(bal.total_equity),
                 format_usd(spendable),
             );
@@ -973,16 +1100,24 @@ async fn show_volume_view(
     user_id: u64,
     state: &BotState,
 ) -> ResponseResult<()> {
+    let network = state.network_for(user_id).await;
+    let trading = state.client(network).clone();
+    let active = match state.active_account(user_id).await {
+        Ok(a) => a,
+        Err(msg) => {
+            let _ = bot.send_message(chat_id, msg).parse_mode(ParseMode::Markdown).await;
+            return Ok(());
+        }
+    };
     let user_opt = state.users.get_user(user_id).await;
     let (account_id, indexer_id) = match user_opt {
-        Some(ref u) => (u.account_id.clone(), u.indexer_account_id.clone()),
+        Some(ref u) => (active.account_id.clone(), active.indexer_account_id.clone()),
         None => {
             return show_not_connected_notice(bot, chat_id, message_id).await;
         }
     };
 
-    match state
-        .trading
+    match trading
         .get_user_volume(&account_id, indexer_id.as_deref())
         .await
     {
@@ -1001,7 +1136,11 @@ async fn show_volume_view(
                 lines.push(format!("• ⟠ ETH: *${}*", format_volume(vol.eth)));
                 lines.push(format!("• ◎ SOL: *${}*", format_volume(vol.sol)));
             }
-            let text = format!("📊 *Trading Volume*\n\n{}", lines.join("\n"));
+            let text = format!(
+                "{}📊 *Trading Volume*\n\n{}",
+                network_header(network),
+                lines.join("\n")
+            );
             edit_or_send(bot, chat_id, message_id, &text, back_to_main_keyboard()).await?;
         }
         Err(e) => {
@@ -1019,6 +1158,15 @@ async fn show_positions_view(
     user_id: u64,
     state: &BotState,
 ) -> ResponseResult<()> {
+    let network = state.network_for(user_id).await;
+    let trading = state.client(network).clone();
+    let active = match state.active_account(user_id).await {
+        Ok(a) => a,
+        Err(msg) => {
+            let _ = bot.send_message(chat_id, msg).parse_mode(ParseMode::Markdown).await;
+            return Ok(());
+        }
+    };
     let user_opt = state.users.get_user(user_id).await;
     let user = match user_opt {
         Some(u) => u,
@@ -1027,13 +1175,15 @@ async fn show_positions_view(
 
     send_typing(bot, chat_id).await;
 
-    match state
-        .trading
-        .get_user_all_open_positions(&user.account_id, user.indexer_account_id.as_deref())
+    match trading
+        .get_user_all_open_positions(&active.account_id, active.indexer_account_id.as_deref())
         .await
     {
         Ok(positions) if positions.is_empty() => {
-            let text = "📋 *Open Positions*\n\nYou currently have no open positions.";
+            let text = format!(
+                "{}📋 *Open Positions*\n\nYou currently have no open positions.",
+                network_header(network)
+            );
             let kb = InlineKeyboardMarkup::new(vec![
                 vec![InlineKeyboardButton::callback(
                     "📊 Open a Position",
@@ -1044,10 +1194,10 @@ async fn show_positions_view(
                     "menu:main",
                 )],
             ]);
-            edit_or_send(bot, chat_id, message_id, text, kb).await?;
+            edit_or_send(bot, chat_id, message_id, &text, kb).await?;
         }
         Ok(positions) => {
-            let mut text = String::from("📋 *Your Open Positions*\n\n");
+            let mut text = format!("{}📋 *Your Open Positions*\n\n", network_header(network));
             let mut close_buttons = Vec::new();
 
             for pos in &positions {
@@ -1107,18 +1257,26 @@ async fn show_orders_view(
     user_id: u64,
     state: &BotState,
 ) -> ResponseResult<()> {
+    let network = state.network_for(user_id).await;
+    let trading = state.client(network).clone();
     let user_opt = state.users.get_user(user_id).await;
     let (account_id, trading_obj_id, indexer_id) = match user_opt {
-        Some(ref u) => (
-            u.account_id.clone(),
-            u.trading_account_object_id.clone(),
-            u.indexer_account_id.clone(),
-        ),
+        Some(_) => match state.active_account(user_id).await {
+            Ok(active) => (
+                active.account_id,
+                active.trading_account_object_id,
+                active.indexer_account_id,
+            ),
+            Err(msg) => {
+                edit_or_send(bot, chat_id, message_id, &msg, back_to_main_keyboard()).await?;
+                return Ok(());
+            }
+        },
         None if state.config.admin_user_id == Some(user_id) => {
-            let eff_acc = state.trading.get_effective_account_id().await;
+            let eff_acc = trading.get_effective_account_id().await;
             (
                 eff_acc.clone(),
-                Some(state.config.account_id.clone()),
+                Some(trading_admin_account_id(state, network)),
                 Some(eff_acc),
             )
         }
@@ -1127,7 +1285,7 @@ async fn show_orders_view(
 
     send_typing(bot, chat_id).await;
 
-    let orders_future = state.trading.get_user_open_orders(
+    let orders_future = trading.get_user_open_orders(
         &account_id,
         trading_obj_id.as_deref(),
         indexer_id.as_deref(),
@@ -1137,7 +1295,10 @@ async fn show_orders_view(
 
     match res {
         Ok(Ok(orders)) if orders.is_empty() => {
-            let text = "📋 *Open Limit Orders*\n\nNo open limit orders.";
+            let text = format!(
+                "{}📋 *Open Limit Orders*\n\nNo open limit orders.",
+                network_header(network)
+            );
             let kb = InlineKeyboardMarkup::new(vec![
                 vec![InlineKeyboardButton::callback(
                     "📊 Place an Order",
@@ -1152,10 +1313,14 @@ async fn show_orders_view(
                     "menu:main",
                 )],
             ]);
-            let _ = edit_or_send(bot, chat_id, message_id, text, kb).await;
+            let _ = edit_or_send(bot, chat_id, message_id, &text, kb).await;
         }
         Ok(Ok(orders)) => {
-            let mut text = format!("📋 *Your Open Limit Orders ({})*\n\n", orders.len());
+            let mut text = format!(
+                "{}📋 *Your Open Limit Orders ({})*\n\n",
+                network_header(network),
+                orders.len()
+            );
             let mut buttons = Vec::new();
 
             for ord in &orders {
@@ -1243,11 +1408,24 @@ async fn handle_cancel_order_button(
     state: &BotState,
     rest: &str,
 ) -> ResponseResult<()> {
-    let user_opt = state.users.get_user(user_id).await;
+    let network = state.network_for(user_id).await;
+    let trading = state.client(network).clone();
+    let user_opt = state.hydrated_user(user_id).await;
     let is_admin = state.config.admin_user_id == Some(user_id);
     if user_opt.is_none() && !is_admin {
         return show_not_connected_notice(bot, chat_id, message_id).await;
     }
+    let active = if user_opt.is_some() {
+        match state.active_account(user_id).await {
+            Ok(a) => Some(a),
+            Err(msg) => {
+                edit_or_send(bot, chat_id, message_id, &msg, back_to_main_keyboard()).await?;
+                return Ok(());
+            }
+        }
+    } else {
+        None
+    };
 
     let parts: Vec<&str> = rest.split(':').collect();
     if parts.len() != 2 {
@@ -1257,8 +1435,7 @@ async fn handle_cancel_order_button(
     }
 
     let market_key = parts[0];
-    let market_id = state
-        .trading
+    let market_id = trading
         .resolve_market(market_key)
         .unwrap_or_else(|| market_key.to_string());
     let order_id: u128 = match parts[1].parse::<u128>() {
@@ -1292,15 +1469,14 @@ async fn handle_cancel_order_button(
             }
         };
 
-        let mut r = state
-            .trading
-            .cancel_user_order_by_id(&user.account_id, &decrypted, &market_id, order_id)
+        let active = active.as_ref().expect("connected user has an active account");
+        let mut r = trading
+            .cancel_user_order_by_id(&active.account_id, &decrypted, &market_id, order_id)
             .await;
         if r.as_ref().map_or(false, |c| !c.success) {
-            if let Some(ref toid) = user.trading_account_object_id {
-                if !toid.eq_ignore_ascii_case(&user.account_id) {
-                    if let Ok(retry_cancel) = state
-                        .trading
+            if let Some(ref toid) = active.trading_account_object_id {
+                if !toid.eq_ignore_ascii_case(&active.account_id) {
+                    if let Ok(retry_cancel) = trading
                         .cancel_user_order_by_id(toid, &decrypted, &market_id, order_id)
                         .await
                     {
@@ -1315,7 +1491,7 @@ async fn handle_cancel_order_button(
         r
     } else {
         // Admin fallback via default client
-        state.trading.cancel_order_by_id(&market_id, order_id).await
+        trading.cancel_order_by_id(&market_id, order_id).await
     };
 
     match res {
@@ -1372,6 +1548,15 @@ async fn show_history_view(
     user_id: u64,
     state: &BotState,
 ) -> ResponseResult<()> {
+    let network = state.network_for(user_id).await;
+    let trading = state.client(network).clone();
+    let active = match state.active_account(user_id).await {
+        Ok(a) => a,
+        Err(msg) => {
+            let _ = bot.send_message(chat_id, msg).parse_mode(ParseMode::Markdown).await;
+            return Ok(());
+        }
+    };
     let user_opt = state.users.get_user(user_id).await;
     let user = match user_opt {
         Some(u) => u,
@@ -1380,17 +1565,22 @@ async fn show_history_view(
 
     send_typing(bot, chat_id).await;
 
-    match state
-        .trading
-        .get_user_trade_history(&user.account_id, user.indexer_account_id.as_deref(), 8)
+    match trading
+        .get_user_trade_history(&active.account_id, active.indexer_account_id.as_deref(), 8)
         .await
     {
         Ok(fills) if fills.is_empty() => {
-            let text = "📜 *Trade History*\n\nNo recent trade fills found for this account.";
-            edit_or_send(bot, chat_id, message_id, text, back_to_main_keyboard()).await?;
+            let text = format!(
+                "{}📜 *Trade History*\n\nNo recent trade fills found for this account.",
+                network_header(network)
+            );
+            edit_or_send(bot, chat_id, message_id, &text, back_to_main_keyboard()).await?;
         }
         Ok(fills) => {
-            let mut text = String::from("📜 *Recent Trade History (Last 8 Fills)*\n\n");
+            let mut text = format!(
+                "{}📜 *Recent Trade History (Last 8 Fills)*\n\n",
+                network_header(network)
+            );
             for f in &fills {
                 let sym = &f.market_symbol;
                 let side_emoji = if f.side.eq_ignore_ascii_case("buy") {
@@ -1441,9 +1631,12 @@ async fn show_alert_market_select(
     bot: &Bot,
     chat_id: ChatId,
     message_id: Option<MessageId>,
+    user_id: u64,
     state: &BotState,
 ) -> ResponseResult<()> {
-    let markets = state.trading.get_markets().await;
+    let network = state.network_for(user_id).await;
+    let trading = state.client(network).clone();
+    let markets = trading.get_markets().await;
     let text = "🔔 *New Price Alert*\n\nSelect an asset to set an alert for:";
     edit_or_send(
         bot,
@@ -1462,6 +1655,8 @@ async fn show_alerts_list(
     user_id: u64,
     state: &BotState,
 ) -> ResponseResult<()> {
+    let network = state.network_for(user_id).await;
+    let trading = state.client(network).clone();
     let alerts = state.alerts.get_user_alerts(user_id).await;
     if alerts.is_empty() {
         let text = "🔔 *Your Price Alerts*\n\nYou have no active price alerts.";
@@ -1521,15 +1716,16 @@ async fn start_alert_setup(
     bot: &Bot,
     chat_id: ChatId,
     message_id: Option<MessageId>,
+    user_id: u64,
     state: &BotState,
     symbol: &str,
 ) -> ResponseResult<()> {
+    let network = state.network_for(user_id).await;
+    let trading = state.client(network).clone();
     let sym_upper = symbol.to_uppercase();
-    let market_id = state
-        .resolve_market(symbol)
+    let market_id = state.resolve_market_on(network, symbol)
         .unwrap_or_else(|| sym_upper.clone());
-    let mark_price = state
-        .trading
+    let mark_price = trading
         .get_market_mark_price(&market_id)
         .await
         .unwrap_or(0.0);
@@ -1573,6 +1769,8 @@ async fn handle_delete_alert(
     state: &BotState,
     alert_id: &str,
 ) -> ResponseResult<()> {
+    let network = state.network_for(user_id).await;
+    let trading = state.client(network).clone();
     let _ = state.alerts.remove_alert(alert_id, user_id).await;
     show_alerts_list(bot, chat_id, message_id, user_id, state).await
 }
@@ -1587,13 +1785,15 @@ async fn handle_connect_private_key(
     state: &BotState,
     raw_key: &str,
 ) -> ResponseResult<()> {
+    let network = state.network_for(user_id).await;
+    let trading = state.client(network).clone();
     let key = raw_key.trim();
     if !key.starts_with("iotaprivkey1") {
         bot.send_message(
             chat_id,
             "❌ *Invalid Key Format*\n\nPrivate key must start with `iotaprivkey1`.",
         )
-        .reply_markup(main_menu_keyboard(false))
+        .reply_markup(menu_keyboard_for(state, user_id, false).await)
         .parse_mode(ParseMode::Markdown)
         .await?;
         return Ok(());
@@ -1610,22 +1810,30 @@ async fn handle_connect_private_key(
                 chat_id,
                 "❌ *Invalid Key*\n\nUnable to derive address from provided key.",
             )
-            .reply_markup(main_menu_keyboard(false))
+            .reply_markup(menu_keyboard_for(state, user_id, false).await)
             .parse_mode(ParseMode::Markdown)
             .await?;
             return Ok(());
         }
     };
 
-    // Lookup on-chain account in Real.xyz indexer
-    let (account_id, trading_account_obj_id) =
-        match state.trading.lookup_account_by_address(&address).await {
-            Some(lookup) => (lookup.account_id, lookup.trading_account_object_id),
-            None => {
-                // If not found in indexer accounts yet, default to address
-                (address.clone(), None)
-            }
-        };
+    // Look up this wallet on both networks. Account IDs are stored separately.
+    let mainnet_lookup = state
+        .client(Network::Mainnet)
+        .lookup_account_by_address(&address)
+        .await;
+    let testnet_lookup = state
+        .client(Network::Testnet)
+        .lookup_account_by_address(&address)
+        .await;
+    let selected_lookup = match network {
+        Network::Mainnet => mainnet_lookup.clone(),
+        Network::Testnet => testnet_lookup.clone(),
+    };
+    let (account_id, trading_account_obj_id) = match selected_lookup {
+        Some(lookup) => (lookup.account_id, lookup.trading_account_object_id),
+        None => (String::new(), None),
+    };
 
     // Encrypt the key with AES-256-GCM using master key + user_id
     let encrypted =
@@ -1636,30 +1844,58 @@ async fn handle_connect_private_key(
                     chat_id,
                     format!("❌ *Encryption Error*\n\nFailed to securely encrypt key: {e}"),
                 )
-                .reply_markup(main_menu_keyboard(false))
+                .reply_markup(menu_keyboard_for(state, user_id, false).await)
                 .parse_mode(ParseMode::Markdown)
                 .await?;
                 return Ok(());
             }
         };
 
-    let user_record = crate::users::StoredUser {
+    let default_slot = match state.config.network {
+        Network::Mainnet => mainnet_lookup.as_ref(),
+        Network::Testnet => testnet_lookup.as_ref(),
+    };
+    let (legacy_account_id, legacy_obj, legacy_indexer) = if let Some(lookup) = default_slot {
+        (
+            lookup.account_id.clone(),
+            lookup.trading_account_object_id.clone(),
+            Some(lookup.account_id.clone()),
+        )
+    } else if !account_id.is_empty() {
+        (
+            account_id.clone(),
+            trading_account_obj_id.clone(),
+            Some(account_id.clone()),
+        )
+    } else {
+        (address.clone(), None, None)
+    };
+
+    let mut user_record = crate::users::StoredUser {
         telegram_id: user_id,
         username,
         address: address.clone(),
-        account_id: account_id.clone(),
-        trading_account_object_id: trading_account_obj_id.clone(),
-        indexer_account_id: Some(account_id.clone()),
+        account_id: legacy_account_id,
+        trading_account_object_id: legacy_obj,
+        indexer_account_id: legacy_indexer,
         encrypted_privkey: encrypted,
         connected_at: chrono::Utc::now().timestamp(),
+        selected_network: Some(network.as_str().to_string()),
+        mainnet_account: mainnet_lookup.map(|l| {
+            crate::users::NetworkAccount::from_lookup(l.account_id, l.trading_account_object_id)
+        }),
+        testnet_account: testnet_lookup.map(|l| {
+            crate::users::NetworkAccount::from_lookup(l.account_id, l.trading_account_object_id)
+        }),
     };
+    user_record.sync_legacy_fields(state.config.network);
 
     if let Err(e) = state.users.save_user(user_record).await {
         bot.send_message(
             chat_id,
             format!("❌ *Storage Error*\n\nFailed to save user account: {e}"),
         )
-        .reply_markup(main_menu_keyboard(false))
+        .reply_markup(menu_keyboard_for(state, user_id, false).await)
         .parse_mode(ParseMode::Markdown)
         .await?;
         return Ok(());
@@ -1675,11 +1911,21 @@ async fn handle_connect_private_key(
         Some(oid) => format!("\n • Trading Account Object: `{oid}`"),
         None => String::new(),
     };
+    let account_line = if account_id.is_empty() {
+        format!(
+            "• {} account: *not created yet* — create one at {}",
+            network.display_name(),
+            network.app_url()
+        )
+    } else {
+        format!("• Account ID: `{account_id}`{obj_line}")
+    };
 
     let text = format!(
         "✅ *Wallet Successfully Connected!*\n\n\
+         • Network: *{}*\n\
          • Address: `{short_addr}`\n\
-         • Account ID: `{account_id}`{obj_line}\n\
+         {account_line}\n\
          • Security: *AES-256-GCM Encrypted*\n\n\
          🛡️ *Your private key is safe:*\n\
          • It has been encrypted with a unique key bound to your account.\n\
@@ -1687,10 +1933,11 @@ async fn handle_connect_private_key(
          • Plaintext keys are never logged and never stored on disk.\n\
          • Orders are signed on-demand in-memory and the key is immediately cleared.\n\n\
          Select an option below to begin trading:",
+        network.badge(),
     );
 
     bot.send_message(chat_id, text)
-        .reply_markup(main_menu_keyboard(true))
+        .reply_markup(menu_keyboard_for(state, user_id, true).await)
         .parse_mode(ParseMode::Markdown)
         .await?;
 
@@ -1705,6 +1952,8 @@ async fn cmd_connect(
     state: &BotState,
     args: &str,
 ) -> ResponseResult<()> {
+    let network = state.network_for(user_id).await;
+    let trading = state.client(network).clone();
     let trimmed = args.trim();
     if trimmed.is_empty() {
         let pending = PendingTrade {
@@ -1741,6 +1990,8 @@ async fn cmd_disconnect(
     user_id: u64,
     state: &BotState,
 ) -> ResponseResult<()> {
+    let network = state.network_for(user_id).await;
+    let trading = state.client(network).clone();
     state.clear_session(chat_id).await;
     let removed = state.users.remove_user(user_id).await.unwrap_or(false);
     let msg = if removed {
@@ -1750,7 +2001,7 @@ async fn cmd_disconnect(
     };
 
     bot.send_message(chat_id, msg)
-        .reply_markup(main_menu_keyboard(false))
+        .reply_markup(menu_keyboard_for(state, user_id, false).await)
         .parse_mode(ParseMode::Markdown)
         .await?;
 
@@ -1768,19 +2019,27 @@ async fn start_trade_from_button(
     direction: TradeDirection,
     symbol: &str,
 ) -> ResponseResult<()> {
+    let network = state.network_for(user_id).await;
+    let trading = state.client(network).clone();
+    let active = match state.active_account(user_id).await {
+        Ok(a) => a,
+        Err(msg) => {
+            let _ = bot.send_message(chat_id, msg).parse_mode(ParseMode::Markdown).await;
+            return Ok(());
+        }
+    };
     if state.users.get_user(user_id).await.is_none() {
         return show_not_connected_notice(bot, chat_id, message_id).await;
     }
 
-    let market_id = match state.resolve_market(symbol) {
+    let market_id = match state.resolve_market_on(network, symbol) {
         Some(m) => m,
         None => {
             bot.send_message(chat_id, "❌ Unknown market.").await?;
             return Ok(());
         }
     };
-    let _ = state
-        .trading
+    let _ = trading
         .get_market_max_leverage_async(&market_id)
         .await;
     let sym_upper = BotState::market_name(&market_id);
@@ -1800,9 +2059,8 @@ async fn start_trade_from_button(
 
     let user_opt = state.users.get_user(user_id).await;
     let bal_info = match user_opt {
-        Some(ref u) => state
-            .trading
-            .get_user_balance(&u.account_id, u.indexer_account_id.as_deref())
+        Some(ref u) => trading
+            .get_user_balance(&active.account_id, active.indexer_account_id.as_deref())
             .await
             .ok(),
         None => None,
@@ -1813,12 +2071,13 @@ async fn start_trade_from_button(
     };
 
     let text = format!(
-        "{emoji} *{dir_name} {sym_upper}*\
+        "{}{emoji} *{dir_name} {sym_upper}*\
          {bal_line}\n\n\
          How much do you want to use?\n\
          • Type an amount in USD (e.g. `50` = $50)\n\
          • Or type a percentage of balance (e.g. `50%`)\n\
-         • Or tap a quick percentage below:"
+         • Or tap a quick percentage below:",
+        network_header(network)
     );
 
     let kb = order_size_keyboard(Some(&format!("market:{}", symbol.to_lowercase())));
@@ -1834,6 +2093,15 @@ async fn handle_order_size_percentage(
     state: &BotState,
     pct: f64,
 ) -> ResponseResult<()> {
+    let network = state.network_for(user_id).await;
+    let trading = state.client(network).clone();
+    let active = match state.active_account(user_id).await {
+        Ok(a) => a,
+        Err(msg) => {
+            let _ = bot.send_message(chat_id, msg).parse_mode(ParseMode::Markdown).await;
+            return Ok(());
+        }
+    };
     let session = state.get_session(chat_id).await;
     let mut pending = match session {
         Some(p) if matches!(p.step, TradeStep::AwaitingUsdAmount) => p,
@@ -1848,9 +2116,8 @@ async fn handle_order_size_percentage(
         }
     };
 
-    let bal = match state
-        .trading
-        .get_user_balance(&user.account_id, user.indexer_account_id.as_deref())
+    let bal = match trading
+        .get_user_balance(&active.account_id, active.indexer_account_id.as_deref())
         .await
     {
         Ok(b) => b,
@@ -1898,8 +2165,7 @@ async fn handle_order_size_percentage(
         return Ok(());
     }
 
-    let max_lev = state
-        .trading
+    let max_lev = trading
         .get_market_max_leverage_async(&pending.market_id)
         .await;
     pending.step = TradeStep::AwaitingLeverage { usd_amount: usd };
@@ -1928,15 +2194,17 @@ async fn handle_order_size_percentage(
 async fn handle_leverage_selection(
     bot: &Bot,
     chat_id: ChatId,
-    _user_id: u64,
+    user_id: u64,
     state: &BotState,
     leverage: f64,
 ) -> ResponseResult<()> {
+    let network = state.network_for(user_id).await;
+    let trading = state.client(network).clone();
     let session = state.get_session(chat_id).await;
     match session {
         Some(mut pending) => {
             if let TradeStep::AwaitingLeverage { usd_amount } = pending.step {
-                let max_lev = state.trading.get_market_max_leverage(&pending.market_id);
+                let max_lev = trading.get_market_max_leverage(&pending.market_id);
                 let clamped_leverage = leverage.min(max_lev).max(1.0);
                 pending.step = TradeStep::AwaitingOrderType {
                     usd_amount,
@@ -1972,6 +2240,8 @@ async fn handle_order_type_choice(
     state: &BotState,
     choice_str: &str,
 ) -> ResponseResult<()> {
+    let network = state.network_for(user_id).await;
+    let trading = state.client(network).clone();
     let session = state.get_session(chat_id).await;
     match session {
         Some(mut pending) => {
@@ -2040,6 +2310,15 @@ async fn execute_button_close(
     symbol: &str,
     pct: f64,
 ) -> ResponseResult<()> {
+    let network = state.network_for(user_id).await;
+    let trading = state.client(network).clone();
+    let active = match state.active_account(user_id).await {
+        Ok(a) => a,
+        Err(msg) => {
+            let _ = bot.send_message(chat_id, msg).parse_mode(ParseMode::Markdown).await;
+            return Ok(());
+        }
+    };
     send_typing(bot, chat_id).await;
 
     let user_opt = state.users.get_user(user_id).await;
@@ -2048,7 +2327,7 @@ async fn execute_button_close(
         None => return show_not_connected_notice(bot, chat_id, message_id).await,
     };
 
-    let market_id = match state.resolve_market(symbol) {
+    let market_id = match state.resolve_market_on(network, symbol) {
         Some(m) => m,
         None => {
             bot.send_message(chat_id, "❌ Unknown market.").await?;
@@ -2057,11 +2336,10 @@ async fn execute_button_close(
     };
     let sym_upper = BotState::market_name(&market_id);
 
-    let pos_opt = match state
-        .trading
+    let pos_opt = match trading
         .get_user_open_position(
-            &user.account_id,
-            user.indexer_account_id.as_deref(),
+            &active.account_id,
+            active.indexer_account_id.as_deref(),
             &market_id,
         )
         .await
@@ -2117,10 +2395,9 @@ async fn execute_button_close(
         }
     };
 
-    let res = state
-        .trading
+    let res = trading
         .place_user_close_order(
-            &user.account_id,
+            &active.account_id,
             &decrypted,
             &market_id,
             close_side,
@@ -2193,22 +2470,31 @@ async fn handle_trade_step(
     mut pending: PendingTrade,
     text: &str,
 ) -> ResponseResult<()> {
+    let network = state.network_for(user_id).await;
+    let trading = state.client(network).clone();
+    let active = match state.active_account(user_id).await {
+        Ok(a) => a,
+        Err(msg) => {
+            let _ = bot.send_message(chat_id, msg).parse_mode(ParseMode::Markdown).await;
+            return Ok(());
+        }
+    };
     match pending.step {
         TradeStep::AwaitingPrivateKey => {
             // Already handled in handle_message
         }
         TradeStep::AwaitingMarket => {
-            let market = match state.resolve_market(text) {
+            let market = match state.resolve_market_on(network, text) {
                 Some(m) => m,
                 None => {
                     bot.send_message(
                         chat_id,
                         format!(
                             "❌ Please choose a valid market: {} (or tap Cancel):",
-                            state.available_markets_summary()
+                            state.available_markets_summary_on(network)
                         ),
                     )
-                    .reply_markup(markets_keyboard(&state.trading.get_cached_markets()))
+                    .reply_markup(markets_keyboard(&trading.get_cached_markets()))
                     .parse_mode(ParseMode::Markdown)
                     .await?;
                     return Ok(());
@@ -2227,9 +2513,8 @@ async fn handle_trade_step(
 
             let user_opt = state.users.get_user(user_id).await;
             let bal_info = match user_opt {
-                Some(ref u) => state
-                    .trading
-                    .get_user_balance(&u.account_id, u.indexer_account_id.as_deref())
+                Some(ref u) => trading
+                    .get_user_balance(&active.account_id, active.indexer_account_id.as_deref())
                     .await
                     .ok(),
                 None => None,
@@ -2279,9 +2564,8 @@ async fn handle_trade_step(
                     }
                 };
 
-                let bal = match state
-                    .trading
-                    .get_user_balance(&user.account_id, user.indexer_account_id.as_deref())
+                let bal = match trading
+                    .get_user_balance(&active.account_id, active.indexer_account_id.as_deref())
                     .await
                 {
                     Ok(b) => b,
@@ -2346,9 +2630,8 @@ async fn handle_trade_step(
 
                 let user_opt = state.users.get_user(user_id).await;
                 let bal_opt = if let Some(ref u) = user_opt {
-                    state
-                        .trading
-                        .get_user_balance(&u.account_id, u.indexer_account_id.as_deref())
+                    trading
+                        .get_user_balance(&active.account_id, active.indexer_account_id.as_deref())
                         .await
                         .ok()
                 } else {
@@ -2380,8 +2663,7 @@ async fn handle_trade_step(
                 }
             };
 
-            let max_lev = state
-                .trading
+            let max_lev = trading
                 .get_market_max_leverage_async(&pending.market_id)
                 .await;
             pending.step = TradeStep::AwaitingLeverage { usd_amount: usd };
@@ -2398,7 +2680,7 @@ async fn handle_trade_step(
                 .await?;
         }
         TradeStep::AwaitingLeverage { usd_amount } => {
-            let max_lev = state.trading.get_market_max_leverage(&pending.market_id);
+            let max_lev = trading.get_market_max_leverage(&pending.market_id);
             let cleaned = text.trim().trim_end_matches(['x', 'X']).trim();
             let lev = match cleaned.parse::<f64>() {
                 Ok(v) if v >= 1.0 && v <= max_lev => v,
@@ -2457,8 +2739,7 @@ async fn handle_trade_step(
                 }
             };
 
-            if let Ok(mark) = state
-                .trading
+            if let Ok(mark) = trading
                 .get_market_mark_price(&pending.market_id)
                 .await
             {
@@ -2555,8 +2836,7 @@ async fn handle_trade_step(
                 }
             };
 
-            let current_price = state
-                .trading
+            let current_price = trading
                 .get_market_mark_price(&market_id)
                 .await
                 .unwrap_or(target_price);
@@ -2577,6 +2857,7 @@ async fn handle_trade_step(
                 trigger_above,
                 created_at: chrono::Utc::now().timestamp(),
                 triggered: false,
+                network: Some(network.as_str().to_string()),
             };
 
             let _ = state.alerts.add_alert(alert).await;
@@ -2639,6 +2920,15 @@ async fn execute_conversational_trade(
     order_type: crate::bot::state::OrderTypeChoice,
     limit_price: Option<f64>,
 ) -> ResponseResult<()> {
+    let network = state.network_for(user_id).await;
+    let trading = state.client(network).clone();
+    let active = match state.active_account(user_id).await {
+        Ok(a) => a,
+        Err(msg) => {
+            let _ = bot.send_message(chat_id, msg).parse_mode(ParseMode::Markdown).await;
+            return Ok(());
+        }
+    };
     send_typing(bot, chat_id).await;
 
     let user_opt = state.users.get_user(user_id).await;
@@ -2659,7 +2949,7 @@ async fn execute_conversational_trade(
         }
     }
 
-    let mark_price = match state.trading.get_market_mark_price(market_id).await {
+    let mark_price = match trading.get_market_mark_price(market_id).await {
         Ok(p) if p > 0.0 => p,
         Ok(_) | Err(_) => {
             bot.send_message(
@@ -2731,8 +3021,7 @@ async fn execute_conversational_trade(
     // limit and the mark so a resting order cannot demand more margin than
     // the user allocated.
     let (qty_str, rounded_qty, price_str, exec_price, total_notional) = if is_market {
-        match state
-            .trading
+        match trading
             .resolve_marketable_qty(market_id, is_buy, usd_amount, leverage, None)
             .await
         {
@@ -2825,10 +3114,9 @@ async fn execute_conversational_trade(
     // The position remains open until the user manually triggers a close.
     let res = match (direction, order_type) {
         (TradeDirection::Long, crate::bot::state::OrderTypeChoice::Market) => {
-            state
-                .trading
+            trading
                 .place_user_market_long(
-                    &user.account_id,
+                    &active.account_id,
                     &decrypted,
                     market_id,
                     &qty_str,
@@ -2837,10 +3125,9 @@ async fn execute_conversational_trade(
                 .await
         }
         (TradeDirection::Short, crate::bot::state::OrderTypeChoice::Market) => {
-            state
-                .trading
+            trading
                 .place_user_market_short(
-                    &user.account_id,
+                    &active.account_id,
                     &decrypted,
                     market_id,
                     &qty_str,
@@ -2849,10 +3136,9 @@ async fn execute_conversational_trade(
                 .await
         }
         (TradeDirection::Long, crate::bot::state::OrderTypeChoice::Limit) => {
-            state
-                .trading
+            trading
                 .place_user_limit_long(
-                    &user.account_id,
+                    &active.account_id,
                     &decrypted,
                     market_id,
                     &qty_str,
@@ -2861,10 +3147,9 @@ async fn execute_conversational_trade(
                 .await
         }
         (TradeDirection::Short, crate::bot::state::OrderTypeChoice::Limit) => {
-            state
-                .trading
+            trading
                 .place_user_limit_short(
-                    &user.account_id,
+                    &active.account_id,
                     &decrypted,
                     market_id,
                     &qty_str,
@@ -3031,6 +3316,8 @@ async fn cmd_start(
     user_id: u64,
     state: &BotState,
 ) -> ResponseResult<()> {
+    let network = state.network_for(user_id).await;
+    let trading = state.client(network).clone();
     show_main_menu(bot, chat_id, None, user_id, state).await
 }
 
@@ -3040,6 +3327,8 @@ async fn cmd_help(
     user_id: u64,
     state: &BotState,
 ) -> ResponseResult<()> {
+    let network = state.network_for(user_id).await;
+    let trading = state.client(network).clone();
     let is_connected = state.users.get_user(user_id).await.is_some();
     let conn_status = if is_connected {
         "🟢 *Wallet Connected*"
@@ -3063,13 +3352,14 @@ async fn cmd_help(
          • `/long <market>` — Start long order (e.g. `/long btc`)\n\
          • `/short <market>` — Start short order (e.g. `/short eth`)\n\
          • `/close <market>` — Close position (e.g. `/close btc`)\n\
+         • `/network` — Switch Mainnet / Testnet\n\
          • `/admin` — View bot stats (admin only)\n\
          • `/cancel` — Abort active setup",
         conn_status
     );
 
     bot.send_message(chat_id, msg)
-        .reply_markup(main_menu_keyboard(is_connected))
+        .reply_markup(menu_keyboard_for(state, user_id, is_connected).await)
         .parse_mode(ParseMode::Markdown)
         .await?;
     Ok(())
@@ -3081,6 +3371,8 @@ async fn cmd_positions(
     user_id: u64,
     state: &BotState,
 ) -> ResponseResult<()> {
+    let network = state.network_for(user_id).await;
+    let trading = state.client(network).clone();
     show_positions_view(bot, chat_id, None, user_id, state).await
 }
 
@@ -3090,6 +3382,8 @@ async fn cmd_orders(
     user_id: u64,
     state: &BotState,
 ) -> ResponseResult<()> {
+    let network = state.network_for(user_id).await;
+    let trading = state.client(network).clone();
     show_orders_view(bot, chat_id, None, user_id, state).await
 }
 
@@ -3099,6 +3393,8 @@ async fn cmd_history(
     user_id: u64,
     state: &BotState,
 ) -> ResponseResult<()> {
+    let network = state.network_for(user_id).await;
+    let trading = state.client(network).clone();
     show_history_view(bot, chat_id, None, user_id, state).await
 }
 
@@ -3109,6 +3405,8 @@ async fn cmd_alert(
     state: &BotState,
     args: &str,
 ) -> ResponseResult<()> {
+    let network = state.network_for(user_id).await;
+    let trading = state.client(network).clone();
     let tokens: Vec<&str> = args.split_whitespace().collect();
     if tokens.len() == 2 {
         let sym_arg = tokens[0];
@@ -3124,14 +3422,14 @@ async fn cmd_alert(
             }
         };
 
-        let market_id = match state.resolve_market(sym_arg) {
+        let market_id = match state.resolve_market_on(network, sym_arg) {
             Some(m) => m,
             None => {
                 bot.send_message(
                     chat_id,
                     format!(
                         "❌ Unknown market. Available: {}",
-                        state.available_markets_summary()
+                        state.available_markets_summary_on(network)
                     ),
                 )
                 .await?;
@@ -3139,8 +3437,7 @@ async fn cmd_alert(
             }
         };
         let sym_upper = BotState::market_name(&market_id);
-        let current_price = state
-            .trading
+        let current_price = trading
             .get_market_mark_price(&market_id)
             .await
             .unwrap_or(target_price);
@@ -3161,6 +3458,7 @@ async fn cmd_alert(
             trigger_above,
             created_at: chrono::Utc::now().timestamp(),
             triggered: false,
+            network: Some(network.as_str().to_string()),
         };
 
         let _ = state.alerts.add_alert(alert).await;
@@ -3193,6 +3491,8 @@ async fn cmd_admin(
     user_id: u64,
     state: &BotState,
 ) -> ResponseResult<()> {
+    let network = state.network_for(user_id).await;
+    let trading = state.client(network).clone();
     match state.config.admin_user_id {
         Some(admin_id) if admin_id == user_id => {}
         _ => {
@@ -3218,8 +3518,7 @@ async fn cmd_admin(
         .filter(|u| u.connected_at >= seven_days_ago)
         .count();
 
-    let total_vol = state
-        .trading
+    let total_vol = trading
         .get_all_users_volume(&all_users)
         .await
         .unwrap_or(0.0);
@@ -3247,6 +3546,8 @@ async fn cmd_balance(
     user_id: u64,
     state: &BotState,
 ) -> ResponseResult<()> {
+    let network = state.network_for(user_id).await;
+    let trading = state.client(network).clone();
     show_balance_view(bot, chat_id, None, user_id, state).await
 }
 
@@ -3256,6 +3557,8 @@ async fn cmd_volume(
     user_id: u64,
     state: &BotState,
 ) -> ResponseResult<()> {
+    let network = state.network_for(user_id).await;
+    let trading = state.client(network).clone();
     // /volume strictly displays user trading volume statistics; it NEVER places any orders.
     show_volume_view(bot, chat_id, None, user_id, state).await
 }
@@ -3267,6 +3570,53 @@ async fn cmd_cancel(bot: &Bot, chat_id: ChatId) -> ResponseResult<()> {
     Ok(())
 }
 
+async fn cmd_network(
+    bot: &Bot,
+    chat_id: ChatId,
+    user_id: u64,
+    state: &BotState,
+    args: &str,
+) -> ResponseResult<()> {
+    let current = state.network_for(user_id).await;
+    let requested = args.trim();
+    if !requested.is_empty() {
+        match Network::parse(requested) {
+            Some(network) => {
+                state.set_network_for(user_id, network).await;
+                state.clear_session(chat_id).await;
+                let text = format!(
+                    "✅ Switched to *{}*\n\nMarkets, balances, positions, and orders now use this network.",
+                    network.badge()
+                );
+                bot.send_message(chat_id, text)
+                    .reply_markup(menu_keyboard_for(state, user_id, state.users.get_user(user_id).await.is_some()).await)
+                    .parse_mode(ParseMode::Markdown)
+                    .await?;
+                return Ok(());
+            }
+            None => {
+                bot.send_message(
+                    chat_id,
+                    "❌ Unknown network. Use `/network mainnet` or `/network testnet`.",
+                )
+                .parse_mode(ParseMode::Markdown)
+                .await?;
+                return Ok(());
+            }
+        }
+    }
+
+    let text = format!(
+        "🌐 *Network*\n\nCurrently trading on *{}*.\n\nMainnet and Testnet accounts, balances, and orders are kept separate. Tap a network to switch:",
+        current.badge()
+    );
+    bot.send_message(chat_id, text)
+        .reply_markup(network_keyboard(current))
+        .parse_mode(ParseMode::Markdown)
+        .await?;
+    Ok(())
+}
+
 async fn cmd_long(
     bot: &Bot,
     chat_id: ChatId,
@@ -3274,6 +3624,15 @@ async fn cmd_long(
     state: &BotState,
     args: &str,
 ) -> ResponseResult<()> {
+    let network = state.network_for(user_id).await;
+    let trading = state.client(network).clone();
+    let active = match state.active_account(user_id).await {
+        Ok(a) => a,
+        Err(msg) => {
+            let _ = bot.send_message(chat_id, msg).parse_mode(ParseMode::Markdown).await;
+            return Ok(());
+        }
+    };
     if state.users.get_user(user_id).await.is_none() {
         return show_not_connected_notice(bot, chat_id, None).await;
     }
@@ -3281,7 +3640,7 @@ async fn cmd_long(
     let tokens: Vec<&str> = args.split_whitespace().collect();
 
     if tokens.is_empty() {
-        show_markets_menu(bot, chat_id, None, state).await?;
+        show_markets_menu(bot, chat_id, None, user_id, state).await?;
         return Ok(());
     }
 
@@ -3299,7 +3658,7 @@ async fn cmd_long(
         return Ok(());
     }
 
-    let parsed = match parse_order_input(args, state) {
+    let parsed = match parse_order_input(args, state, state.network_for(user_id).await) {
         Ok(p) => p,
         Err(e) => {
             bot.send_message(chat_id, e.user_message()).await?;
@@ -3332,20 +3691,18 @@ async fn cmd_long(
             ref market,
             ref qty,
         } => {
-            let (sized_qty, price) = state
-                .trading
+            let (sized_qty, price) = trading
                 .cap_requested_market_qty(
-                    &user.account_id,
-                    user.indexer_account_id.as_deref(),
+                    &active.account_id,
+                    active.indexer_account_id.as_deref(),
                     market,
                     true,
                     qty,
                 )
                 .await;
-            state
-                .trading
+            trading
                 .place_user_market_long(
-                    &user.account_id,
+                    &active.account_id,
                     &decrypted,
                     market,
                     &sized_qty,
@@ -3358,9 +3715,8 @@ async fn cmd_long(
             ref qty,
             ref price,
         } => {
-            state
-                .trading
-                .place_user_limit_long(&user.account_id, &decrypted, market, qty, price)
+            trading
+                .place_user_limit_long(&active.account_id, &decrypted, market, qty, price)
                 .await
         }
     };
@@ -3400,6 +3756,15 @@ async fn cmd_short(
     state: &BotState,
     args: &str,
 ) -> ResponseResult<()> {
+    let network = state.network_for(user_id).await;
+    let trading = state.client(network).clone();
+    let active = match state.active_account(user_id).await {
+        Ok(a) => a,
+        Err(msg) => {
+            let _ = bot.send_message(chat_id, msg).parse_mode(ParseMode::Markdown).await;
+            return Ok(());
+        }
+    };
     if state.users.get_user(user_id).await.is_none() {
         return show_not_connected_notice(bot, chat_id, None).await;
     }
@@ -3407,7 +3772,7 @@ async fn cmd_short(
     let tokens: Vec<&str> = args.split_whitespace().collect();
 
     if tokens.is_empty() {
-        show_markets_menu(bot, chat_id, None, state).await?;
+        show_markets_menu(bot, chat_id, None, user_id, state).await?;
         return Ok(());
     }
 
@@ -3425,7 +3790,7 @@ async fn cmd_short(
         return Ok(());
     }
 
-    let parsed = match parse_order_input(args, state) {
+    let parsed = match parse_order_input(args, state, state.network_for(user_id).await) {
         Ok(p) => p,
         Err(e) => {
             bot.send_message(chat_id, e.user_message()).await?;
@@ -3458,20 +3823,18 @@ async fn cmd_short(
             ref market,
             ref qty,
         } => {
-            let (sized_qty, price) = state
-                .trading
+            let (sized_qty, price) = trading
                 .cap_requested_market_qty(
-                    &user.account_id,
-                    user.indexer_account_id.as_deref(),
+                    &active.account_id,
+                    active.indexer_account_id.as_deref(),
                     market,
                     false,
                     qty,
                 )
                 .await;
-            state
-                .trading
+            trading
                 .place_user_market_short(
-                    &user.account_id,
+                    &active.account_id,
                     &decrypted,
                     market,
                     &sized_qty,
@@ -3484,9 +3847,8 @@ async fn cmd_short(
             ref qty,
             ref price,
         } => {
-            state
-                .trading
-                .place_user_limit_short(&user.account_id, &decrypted, market, qty, price)
+            trading
+                .place_user_limit_short(&active.account_id, &decrypted, market, qty, price)
                 .await
         }
     };
@@ -3526,6 +3888,15 @@ async fn cmd_close(
     state: &BotState,
     args: &str,
 ) -> ResponseResult<()> {
+    let network = state.network_for(user_id).await;
+    let trading = state.client(network).clone();
+    let active = match state.active_account(user_id).await {
+        Ok(a) => a,
+        Err(msg) => {
+            let _ = bot.send_message(chat_id, msg).parse_mode(ParseMode::Markdown).await;
+            return Ok(());
+        }
+    };
     let user_opt = state.users.get_user(user_id).await;
     let user = match user_opt {
         Some(u) => u,
@@ -3534,19 +3905,19 @@ async fn cmd_close(
 
     let tokens: Vec<&str> = args.split_whitespace().collect();
     if tokens.is_empty() {
-        show_markets_menu(bot, chat_id, None, state).await?;
+        show_markets_menu(bot, chat_id, None, user_id, state).await?;
         return Ok(());
     }
 
-    let (market_token, percentage, manual_price) = parse_close_args(&tokens, state);
-    let market_id = match state.resolve_market(&market_token) {
+    let (market_token, percentage, manual_price) = parse_close_args(&tokens, state, state.network_for(user_id).await);
+    let market_id = match state.resolve_market_on(network, &market_token) {
         Some(m) => m,
         None => {
             bot.send_message(
                 chat_id,
                 format!("❌ Unknown market `{market_token}`. Select a market:"),
             )
-            .reply_markup(markets_keyboard(&state.trading.get_cached_markets()))
+            .reply_markup(markets_keyboard(&trading.get_cached_markets()))
             .parse_mode(ParseMode::Markdown)
             .await?;
             return Ok(());
@@ -3556,11 +3927,10 @@ async fn cmd_close(
     send_typing(bot, chat_id).await;
     let symbol = BotState::market_name(&market_id);
 
-    let pos_opt = match state
-        .trading
+    let pos_opt = match trading
         .get_user_open_position(
-            &user.account_id,
-            user.indexer_account_id.as_deref(),
+            &active.account_id,
+            active.indexer_account_id.as_deref(),
             &market_id,
         )
         .await
@@ -3627,10 +3997,9 @@ async fn cmd_close(
         }
     };
 
-    let res = state
-        .trading
+    let res = trading
         .place_user_close_order(
-            &user.account_id,
+            &active.account_id,
             &decrypted,
             &market_id,
             close_side,
@@ -3706,13 +4075,11 @@ async fn cmd_close(
     Ok(())
 }
 
-fn parse_close_args(tokens: &[&str], state: &BotState) -> (String, f64, Option<String>) {
+fn parse_close_args(tokens: &[&str], state: &BotState, network: Network) -> (String, f64, Option<String>) {
     if tokens.is_empty() {
         return (
             state
-                .config
-                .default_market
-                .clone()
+                .resolve_market_on(network, "")
                 .unwrap_or_else(|| "btc".into()),
             100.0,
             None,
@@ -3722,9 +4089,7 @@ fn parse_close_args(tokens: &[&str], state: &BotState) -> (String, f64, Option<S
     let token0_clean = tokens[0].trim_end_matches('%');
     if let Ok(num) = token0_clean.parse::<f64>() {
         let default_m = state
-            .config
-            .default_market
-            .clone()
+            .resolve_market_on(network, "")
             .unwrap_or_else(|| "btc".into());
         if num <= 100.0 {
             let price = tokens.get(1).map(|s| s.to_string());
@@ -3767,14 +4132,14 @@ enum ParsedOrderArgs {
     },
 }
 
-fn parse_order_input(args: &str, state: &BotState) -> Result<ParsedOrderArgs, BotError> {
+fn parse_order_input(args: &str, state: &BotState, network: Network) -> Result<ParsedOrderArgs, BotError> {
     let parts: Vec<&str> = args.split_whitespace().collect();
     match parts.as_slice() {
         [market_arg, qty, price] => {
-            let market = state.resolve_market(market_arg).ok_or_else(|| {
+            let market = state.resolve_market_on(network, market_arg).ok_or_else(|| {
                 BotError::InvalidArg(format!(
                     "Unknown market '{market_arg}'. Available: {}",
-                    state.available_markets_summary()
+                    state.available_markets_summary_on(network)
                 ))
             })?;
             let (clean_qty, _decimals, rounded) = crate::trading::sanitize_order_quantity_for_market(&market, qty);
@@ -3795,7 +4160,7 @@ fn parse_order_input(args: &str, state: &BotState) -> Result<ParsedOrderArgs, Bo
             })
         }
         [arg1, arg2] => {
-            if let Some(market) = state.resolve_market(arg1) {
+            if let Some(market) = state.resolve_market_on(network, arg1) {
                 let (clean_qty, _decimals, rounded) = crate::trading::sanitize_order_quantity_for_market(&market, arg2);
                 if rounded <= 0.0 {
                     let min_lot = crate::trading::get_cached_market_lot_size(&market);
@@ -3811,8 +4176,7 @@ fn parse_order_input(args: &str, state: &BotState) -> Result<ParsedOrderArgs, Bo
                     qty: clean_qty,
                 })
             } else {
-                let market = state
-                    .resolve_market("")
+                let market = state.resolve_market_on(network, "")
                     .ok_or(BotError::NoDefaultMarket)?;
                 let (clean_qty, _decimals, rounded) = crate::trading::sanitize_order_quantity_for_market(&market, arg1);
                 if rounded <= 0.0 {
