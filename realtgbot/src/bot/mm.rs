@@ -20,26 +20,49 @@ use super::{
 use crate::{
     config::Network,
     mm::{
-        self, apply_budget, build_quote_plan, circuit_breaker_tripped, drawdown_triggered,
-        is_mm_admin, min_notional_warning, should_replace_quote, signed_position_qty, MmParams,
-        QuoteMode, QuoteOrder, QuotePlan, DEFAULT_MARKET,
+        self, apply_budget, apply_safety_revert, build_quote_plan, circuit_breaker_tripped,
+        cost_per_million, drawdown_triggered, evaluate_shield, format_all_settings, is_mm_admin,
+        min_notional_warning, position_stop_triggered, queue_rejump_blocked, safety_revert_ready,
+        should_recenter, should_replace_quote, signed_position_qty, stop_exit_price, MmParams,
+        PriceWindow, QuoteMode, QuoteOrder, QuotePlan, ShieldDecision, DEFAULT_MARKET,
+        FAST_MOVE_COOLDOWN_S,
     },
+    mm_feed::{binance_symbol_for_base, feed_http_client, fetch_binance_mid},
     trading::{MarketInfo, OpenLimitOrder, TradingClient},
 };
+
+const SHIELD_POLL_MS: u64 = 400;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MmInputField {
     Budget,
     OrderSize,
-    SpreadBps,
     MaxInventory,
-    MaxLoss,
-    RefreshSecs,
+    SessionLoss,
+    DailyLoss,
+    EntryEdge,
+    ExitEdge,
+    InventorySkew,
+    StopLoss,
+    StaleCancel,
+    BinanceMove,
+    FastMove,
+    VolPause,
+    TrendGuard,
+    TrendFilter,
+    Recenter,
+    Refresh,
+    Cooldown,
+    Turnover,
+    CostAlert,
+    SafetyRevert,
 }
 
 #[derive(Debug, Clone)]
 pub struct MmStatus {
     pub running: bool,
+    pub paused: bool,
+    pub pause_reason: String,
     pub network: Option<Network>,
     pub bid: Option<String>,
     pub ask: Option<String>,
@@ -50,12 +73,16 @@ pub struct MmStatus {
     pub start_equity: f64,
     pub current_equity: f64,
     pub last_status: String,
+    pub feed_label: String,
+    pub cost_per_m: Option<f64>,
 }
 
 impl Default for MmStatus {
     fn default() -> Self {
         Self {
             running: false,
+            paused: false,
+            pause_reason: String::new(),
             network: None,
             bid: None,
             ask: None,
@@ -66,6 +93,8 @@ impl Default for MmStatus {
             start_equity: 0.0,
             current_equity: 0.0,
             last_status: "Stopped".into(),
+            feed_label: "Real mid".into(),
+            cost_per_m: None,
         }
     }
 }
@@ -80,6 +109,15 @@ struct MmRuntime {
     user_key: Option<Zeroizing<String>>,
     chat_id: Option<ChatId>,
     started_at_ms: i64,
+    window: PriceWindow,
+    quote_ref_price: f64,
+    last_replace_ms: i64,
+    fast_move_until_ms: i64,
+    using_binance: bool,
+    utc_day: String,
+    day_start_equity: f64,
+    cost_alerted: bool,
+    safety_reverted: bool,
 }
 
 impl Default for MmRuntime {
@@ -94,18 +132,29 @@ impl Default for MmRuntime {
             user_key: None,
             chat_id: None,
             started_at_ms: 0,
+            window: PriceWindow::new(),
+            quote_ref_price: 0.0,
+            last_replace_ms: 0,
+            fast_move_until_ms: 0,
+            using_binance: false,
+            utc_day: String::new(),
+            day_start_equity: 0.0,
+            cost_alerted: false,
+            safety_reverted: false,
         }
     }
 }
 
 pub struct MmStore {
     inner: RwLock<MmRuntime>,
+    http: reqwest::Client,
 }
 
 impl MmStore {
     pub fn new() -> Self {
         Self {
             inner: RwLock::new(MmRuntime::default()),
+            http: feed_http_client(),
         }
     }
 
@@ -161,19 +210,8 @@ async fn require_admin(bot: &Bot, chat_id: ChatId, user_id: u64, state: &BotStat
 
 fn panel_keyboard(running: bool) -> InlineKeyboardMarkup {
     let mut rows = vec![
-        vec![InlineKeyboardButton::callback("💰 Set Budget", "mm:bud")],
-        vec![
-            InlineKeyboardButton::callback("🪙 Market", "mm:mkt"),
-            InlineKeyboardButton::callback("💵 Size", "mm:sz"),
-        ],
-        vec![
-            InlineKeyboardButton::callback("📏 Spread", "mm:sp"),
-            InlineKeyboardButton::callback("📦 Inventory", "mm:inv"),
-        ],
-        vec![
-            InlineKeyboardButton::callback("🛑 Max loss", "mm:loss"),
-            InlineKeyboardButton::callback("⏱ Interval", "mm:int"),
-        ],
+        vec![InlineKeyboardButton::callback("💰 Budget", "mm:bud")],
+        vec![InlineKeyboardButton::callback("📊 Market", "mm:mkt")],
     ];
     if running {
         rows.push(vec![InlineKeyboardButton::callback(
@@ -182,18 +220,78 @@ fn panel_keyboard(running: bool) -> InlineKeyboardMarkup {
         )]);
     } else {
         rows.push(vec![InlineKeyboardButton::callback(
-            "▶️ Start MM",
+            "▶️ Start Auto",
             "mm:start",
         )]);
     }
     rows.push(vec![
         InlineKeyboardButton::callback("🔄 Refresh", "mm:refresh"),
+        InlineKeyboardButton::callback("⚙️ Advanced", "mm:adv"),
         InlineKeyboardButton::callback("⬅️ Back", "menu:main"),
     ]);
     InlineKeyboardMarkup::new(rows)
 }
 
-fn preset_keyboard(prefix: &str, values: &[&str], custom: &str) -> InlineKeyboardMarkup {
+fn advanced_keyboard() -> InlineKeyboardMarkup {
+    InlineKeyboardMarkup::new(vec![
+        vec![
+            InlineKeyboardButton::callback("💵 Order Size", "mm:sz"),
+            InlineKeyboardButton::callback("📦 Max Inventory", "mm:inv"),
+        ],
+        vec![
+            InlineKeyboardButton::callback("🛑 Session Loss", "mm:loss"),
+            InlineKeyboardButton::callback("📅 Daily Loss", "mm:dloss"),
+        ],
+        vec![
+            InlineKeyboardButton::callback("📈 Entry Edge", "mm:entry"),
+            InlineKeyboardButton::callback("📉 Exit Edge", "mm:exit"),
+        ],
+        vec![
+            InlineKeyboardButton::callback("↔️ Inventory Skew", "mm:skew"),
+            InlineKeyboardButton::callback("🎯 Stop Loss", "mm:sl"),
+        ],
+        vec![
+            InlineKeyboardButton::callback("🛡 Binance Shield", "mm:bnc"),
+            InlineKeyboardButton::callback("⚡ Fast-Move Pull", "mm:fast"),
+        ],
+        vec![
+            InlineKeyboardButton::callback("🌪 Vol Pause", "mm:vol"),
+            InlineKeyboardButton::callback("📐 Trend Guard", "mm:trg"),
+        ],
+        vec![
+            InlineKeyboardButton::callback("🌊 Trend Filter", "mm:trf"),
+            InlineKeyboardButton::callback("🧊 Stale Cancel", "mm:stale"),
+        ],
+        vec![
+            InlineKeyboardButton::callback("🎯 Recenter", "mm:rec"),
+            InlineKeyboardButton::callback("⏱ Refresh", "mm:int"),
+        ],
+        vec![
+            InlineKeyboardButton::callback("⏳ Cooldown", "mm:cd"),
+            InlineKeyboardButton::callback("📊 Turnover Cap", "mm:to"),
+        ],
+        vec![
+            InlineKeyboardButton::callback("💸 Cost Alert", "mm:cost"),
+            InlineKeyboardButton::callback("♻️ Safety Revert", "mm:safe"),
+        ],
+        vec![InlineKeyboardButton::callback(
+            "📋 View All Settings",
+            "mm:view",
+        )],
+        vec![InlineKeyboardButton::callback(
+            "♻️ Reset to Auto Defaults",
+            "mm:reset",
+        )],
+        vec![InlineKeyboardButton::callback("⬅️ Back", "mm:panel")],
+    ])
+}
+
+fn preset_keyboard(
+    prefix: &str,
+    values: &[&str],
+    custom: &str,
+    back: &str,
+) -> InlineKeyboardMarkup {
     let mut row = Vec::new();
     let mut rows = Vec::new();
     for value in values {
@@ -209,8 +307,23 @@ fn preset_keyboard(prefix: &str, values: &[&str], custom: &str) -> InlineKeyboar
         rows.push(row);
     }
     rows.push(vec![InlineKeyboardButton::callback("✏️ Custom", custom)]);
-    rows.push(vec![InlineKeyboardButton::callback("⬅️ Back", "mm:panel")]);
+    rows.push(vec![InlineKeyboardButton::callback("⬅️ Back", back)]);
     InlineKeyboardMarkup::new(rows)
+}
+
+fn state_label(status: &MmStatus) -> String {
+    if status.running && status.paused {
+        let reason = if status.pause_reason.is_empty() {
+            status.last_status.as_str()
+        } else {
+            status.pause_reason.as_str()
+        };
+        format!("⏸ PAUSED ({reason})")
+    } else if status.running {
+        "🟢 RUNNING".into()
+    } else {
+        "⏹ STOPPED".into()
+    }
 }
 
 fn format_panel(
@@ -220,36 +333,36 @@ fn format_panel(
     rules_warning: Option<&str>,
 ) -> String {
     let run_network = status.network.unwrap_or(network);
-    let state = if status.running { "Running" } else { "Stopped" };
     let pnl = status.current_equity - status.start_equity;
     let bid = status.bid.as_deref().unwrap_or("—");
     let ask = status.ask.as_deref().unwrap_or("—");
+    let cost = match status.cost_per_m {
+        Some(v) => format!("${v:.2}"),
+        None => "—".into(),
+    };
     let mut text = format!(
         "🤖 *Market Maker*\n\
          {}\n\n\
-         • State: *{state}*\n\
+         • State: *{}*\n\
          • Network: *{}*\n\
+         • Strategy: *Auto (Best)*\n\
          • Market: *{}*\n\
          • Budget: *${:.2}*\n\
-         • Size: *${:.2}* · Spread: *{:.0} bps*\n\
-         • Max inventory: *${:.2}* · Max loss: *${:.2}*\n\
-         • Interval: *{}s*\n\n\
+         • Reference: *{}*\n\n\
          • Resting bid: `{}`\n\
          • Resting ask: `{}`\n\
-         • Position: `{:.6}` (~${})\n\
-         • Session volume: *${}*\n\
+         • Net Position: `{:.6}` (~${})\n\
+         • Session Volume: *${}*\n\
          • Fills: *{}*\n\
-         • Equity: *${}* → *${}* · PnL *${:.2}*\n\
+         • Equity: *${}* → *${}* · Session PnL *${:.2}*\n\
+         • Cost / $1M vol: *{}*\n\
          • Last: {}",
         run_network.badge(),
+        state_label(status),
         mm::network_lock_label(run_network),
         params.market_symbol,
         params.budget_usd,
-        params.order_size_usd,
-        params.spread_bps,
-        params.max_inventory_usd,
-        params.max_loss_usd,
-        params.refresh_secs,
+        status.feed_label,
         bid,
         ask,
         status.position_qty,
@@ -259,6 +372,7 @@ fn format_panel(
         format_usd(status.start_equity),
         format_usd(status.current_equity),
         pnl,
+        cost,
         status.last_status,
     );
     if status.running && run_network != network {
@@ -304,6 +418,27 @@ async fn ensure_default_market(state: &BotState, user_id: u64) {
     }
 }
 
+async fn preview_feed_label(state: &BotState, user_id: u64, params: &MmParams) -> String {
+    if state.mm.is_running().await {
+        return state.mm.status().await.feed_label;
+    }
+    let network = state.network_for(user_id).await;
+    let base = selected_market(state.client(network), params)
+        .await
+        .map(|m| m.base_asset)
+        .unwrap_or_else(|| params.short_name.to_ascii_uppercase());
+    match binance_symbol_for_base(&base) {
+        Some(symbol) => {
+            if fetch_binance_mid(&state.mm.http, &symbol).await.is_some() {
+                format!("Binance {symbol}")
+            } else {
+                format!("Real mid (Binance {symbol} unavailable)")
+            }
+        }
+        None => "Real mid".into(),
+    }
+}
+
 pub async fn show_panel(
     bot: &Bot,
     chat_id: ChatId,
@@ -318,7 +453,10 @@ pub async fn show_panel(
     let network = state.network_for(user_id).await;
     let trading = state.client(network);
     let params = state.mm.params().await;
-    let status = state.mm.status().await;
+    let mut status = state.mm.status().await;
+    if !status.running {
+        status.feed_label = preview_feed_label(state, user_id, &params).await;
+    }
     let warning = selected_market(trading, &params)
         .await
         .and_then(|m| min_notional_warning(params.order_size_usd, m.mm_rules()));
@@ -331,6 +469,37 @@ pub async fn show_panel(
         panel_keyboard(status.running),
     )
     .await
+}
+
+async fn show_advanced(
+    bot: &Bot,
+    chat_id: ChatId,
+    message_id: Option<MessageId>,
+    user_id: u64,
+    state: &BotState,
+) -> ResponseResult<()> {
+    if !require_admin(bot, chat_id, user_id, state).await {
+        return Ok(());
+    }
+    let params = state.mm.params().await;
+    let text = format!(
+        "⚙️ *MM Advanced*\n\
+         Auto (Best) defaults are already loaded. Override a knob only if you need to.\n\n\
+         Size *${:.2}* · Inventory *${:.2}*\n\
+         Session loss *${:.2}* · Daily loss *${:.2}*\n\
+         Entry *{:.2} bps* · Exit *{:.2} bps* · Skew *{:.2} bps*\n\
+         Stop *{:.1} bps* · Refresh *{:.1}s*",
+        params.order_size_usd,
+        params.max_inventory_usd,
+        params.max_loss_usd,
+        params.daily_loss_usd,
+        params.entry_edge_bps,
+        params.exit_edge_bps,
+        params.inventory_skew_bps,
+        params.stop_loss_bps,
+        params.refresh_interval_s,
+    );
+    edit_or_send(bot, chat_id, message_id, &text, advanced_keyboard()).await
 }
 
 fn parse_budget_command(args: &str) -> Option<Result<f64, String>> {
@@ -458,9 +627,72 @@ async fn apply_market(state: &BotState, user_id: u64, short: &str) {
     }
 }
 
-fn parse_positive(text: &str) -> Option<f64> {
+fn parse_number(text: &str) -> Option<f64> {
     let cleaned = text.trim().trim_start_matches('$').replace(',', "");
-    cleaned.parse::<f64>().ok().filter(|v| *v > 0.0)
+    cleaned.parse::<f64>().ok().filter(|v| v.is_finite())
+}
+
+fn parse_positive(text: &str) -> Option<f64> {
+    parse_number(text).filter(|v| *v > 0.0)
+}
+
+fn field_allows_zero(field: MmInputField) -> bool {
+    !matches!(
+        field,
+        MmInputField::Budget
+            | MmInputField::OrderSize
+            | MmInputField::MaxInventory
+            | MmInputField::SessionLoss
+            | MmInputField::DailyLoss
+            | MmInputField::Refresh
+    )
+}
+
+fn field_allows_negative(field: MmInputField) -> bool {
+    matches!(field, MmInputField::ExitEdge)
+}
+
+fn apply_field(params: &mut MmParams, field: MmInputField, value: f64) -> Result<(), String> {
+    match field {
+        MmInputField::Budget => apply_budget(params, value),
+        MmInputField::OrderSize => params.order_size_usd = value,
+        MmInputField::MaxInventory => params.max_inventory_usd = value,
+        MmInputField::SessionLoss => {
+            let cap = params.budget_usd.max(0.01);
+            if value > cap + 1e-9 {
+                return Err(format!(
+                    "Session loss can be at most 100% of budget (${cap:.2})."
+                ));
+            }
+            params.max_loss_usd = value;
+        }
+        MmInputField::DailyLoss => {
+            let cap = params.budget_usd.max(0.01);
+            if value > cap + 1e-9 {
+                return Err(format!(
+                    "Daily loss can be at most 100% of budget (${cap:.2})."
+                ));
+            }
+            params.daily_loss_usd = value;
+        }
+        MmInputField::EntryEdge => params.entry_edge_bps = value.max(0.0),
+        MmInputField::ExitEdge => params.exit_edge_bps = value,
+        MmInputField::InventorySkew => params.inventory_skew_bps = value.max(0.0),
+        MmInputField::StopLoss => params.stop_loss_bps = value.max(0.0),
+        MmInputField::StaleCancel => params.stale_quote_cancel_bps = value.max(0.0),
+        MmInputField::BinanceMove => params.cancel_on_binance_move_bps = value.max(0.0),
+        MmInputField::FastMove => params.fast_move_bps = value.max(0.0),
+        MmInputField::VolPause => params.vol_pause_bps = value.max(0.0),
+        MmInputField::TrendGuard => params.trend_guard_bps = value.max(0.0),
+        MmInputField::TrendFilter => params.trend_filter_bps = value.max(0.0),
+        MmInputField::Recenter => params.recenter_min_move_bps = value.max(0.0),
+        MmInputField::Refresh => params.refresh_interval_s = value.clamp(0.5, 60.0),
+        MmInputField::Cooldown => params.queue_rejump_cooldown_s = value.max(0.0),
+        MmInputField::Turnover => params.turnover_cap_usd = value.max(0.0),
+        MmInputField::CostAlert => params.cost_alert_per_m = value.max(0.0),
+        MmInputField::SafetyRevert => params.safety_revert_per_m = value.max(0.0),
+    }
+    Ok(())
 }
 
 pub async fn handle_custom_input(
@@ -476,35 +708,45 @@ pub async fn handle_custom_input(
     if !is_mm_admin(state.config.admin_user_id, user_id) {
         return Ok(true);
     }
-    if state.mm.is_running().await {
-        bot.send_message(chat_id, "Stop the Market Maker before changing settings.")
+    if matches!(field, MmInputField::Budget) && state.mm.is_running().await {
+        bot.send_message(chat_id, "Stop the Market Maker before changing budget.")
             .await?;
         show_panel(bot, chat_id, None, user_id, state).await?;
         return Ok(true);
     }
-    let Some(value) = parse_positive(text) else {
+    let parsed = parse_number(text);
+    let valid = parsed.filter(|v| {
+        if field_allows_negative(field) {
+            true
+        } else if field_allows_zero(field) {
+            *v >= 0.0
+        } else {
+            *v > 0.0
+        }
+    });
+    let Some(value) = valid else {
         state.mm.set_input(chat_id, field).await;
         bot.send_message(
             chat_id,
-            "Send a positive number, or tap Back on the MM panel.",
+            "Send a valid number, or tap Back on the MM panel. Use 0 to turn a guard off.",
         )
         .await?;
         return Ok(true);
     };
     {
         let mut guard = state.mm.inner.write().await;
-        match field {
-            MmInputField::Budget => apply_budget(&mut guard.params, value),
-            MmInputField::OrderSize => guard.params.order_size_usd = value,
-            MmInputField::SpreadBps => guard.params.spread_bps = value,
-            MmInputField::MaxInventory => guard.params.max_inventory_usd = value,
-            MmInputField::MaxLoss => guard.params.max_loss_usd = value,
-            MmInputField::RefreshSecs => {
-                guard.params.refresh_secs = value.round().clamp(2.0, 60.0) as u64
-            }
+        if let Err(e) = apply_field(&mut guard.params, field, value) {
+            drop(guard);
+            bot.send_message(chat_id, e).await?;
+            show_advanced(bot, chat_id, None, user_id, state).await?;
+            return Ok(true);
         }
     }
-    show_panel(bot, chat_id, None, user_id, state).await?;
+    if matches!(field, MmInputField::Budget) {
+        show_panel(bot, chat_id, None, user_id, state).await?;
+    } else {
+        show_advanced(bot, chat_id, None, user_id, state).await?;
+    }
     Ok(true)
 }
 
@@ -525,7 +767,6 @@ async fn resolve_mm_account(
         return Ok((active.account_id, active.indexer_account_id, Some(key)));
     }
 
-    // Optional env fallback for the admin when no per-network wallet is connected.
     let trading = state.client(network);
     let account_id = trading.get_effective_account_id().await;
     if account_id.trim().is_empty() {
@@ -602,7 +843,9 @@ async fn start_mm(
         }
     };
 
+    let feed_label = preview_feed_label(state, user_id, &params).await;
     let (stop_tx, stop_rx) = watch::channel(false);
+    let today = chrono::Utc::now().format("%Y-%m-%d").to_string();
     {
         let mut guard = state.mm.inner.write().await;
         guard.params.market_id = market.market_id.clone();
@@ -614,12 +857,22 @@ async fn start_mm(
         guard.chat_id = Some(chat_id);
         guard.started_at_ms = chrono::Utc::now().timestamp_millis();
         guard.stop_tx = Some(stop_tx);
+        guard.window.clear();
+        guard.quote_ref_price = 0.0;
+        guard.last_replace_ms = 0;
+        guard.fast_move_until_ms = 0;
+        guard.using_binance = feed_label.starts_with("Binance ");
+        guard.utc_day = today;
+        guard.day_start_equity = balance.total_equity;
+        guard.cost_alerted = false;
+        guard.safety_reverted = false;
         guard.status = MmStatus {
             running: true,
             network: Some(network),
             start_equity: balance.total_equity,
             current_equity: balance.total_equity,
-            last_status: format!("Starting on {}", network.badge()),
+            last_status: format!("Starting Auto on {}", network.badge()),
+            feed_label,
             ..MmStatus::default()
         };
         guard.status.start_equity = balance.total_equity;
@@ -631,7 +884,7 @@ async fn start_mm(
         network = %network,
         market = %market.symbol,
         equity = balance.total_equity,
-        "Admin MM started"
+        "Admin MM Auto started"
     );
 
     let runner_state = state_arc.clone();
@@ -643,7 +896,7 @@ async fn start_mm(
     bot.send_message(
         chat_id,
         format!(
-            "▶️ Market Maker started on *{}* · *{}*.\nQuotes are post-only. Open /mm to watch status.",
+            "▶️ Auto Market Maker started on *{}* · *{}*.\nQuotes are post-only. Open /mm to watch status.",
             network.badge(),
             market.symbol
         ),
@@ -662,6 +915,8 @@ async fn stop_mm(bot: &Bot, chat_id: ChatId, user_id: u64, state: &BotState, rea
         let user_key = guard.user_key.clone();
         let market_id = guard.params.market_id.clone();
         guard.status.running = false;
+        guard.status.paused = false;
+        guard.status.pause_reason.clear();
         guard.status.last_status = reason.to_string();
         guard.status.bid = None;
         guard.status.ask = None;
@@ -688,6 +943,25 @@ async fn stop_mm(bot: &Bot, chat_id: ChatId, user_id: u64, state: &BotState, rea
     let _ = show_panel(bot, chat_id, None, user_id, state).await;
 }
 
+async fn prompt_advanced_field(
+    bot: &Bot,
+    chat_id: ChatId,
+    message_id: Option<MessageId>,
+    title: &str,
+    prefix: &str,
+    values: &[&str],
+    custom: &str,
+) -> ResponseResult<()> {
+    edit_or_send(
+        bot,
+        chat_id,
+        message_id,
+        title,
+        preset_keyboard(prefix, values, custom, "mm:adv"),
+    )
+    .await
+}
+
 pub async fn handle_callback(
     bot: &Bot,
     chat_id: ChatId,
@@ -705,6 +979,10 @@ pub async fn handle_callback(
             state.mm.clear_input(chat_id).await;
             show_panel(bot, chat_id, message_id, user_id, &state).await?;
         }
+        "mm:adv" => {
+            state.mm.clear_input(chat_id).await;
+            show_advanced(bot, chat_id, message_id, user_id, &state).await?;
+        }
         "mm:start" => {
             start_mm(bot, chat_id, user_id, state.clone()).await?;
         }
@@ -720,8 +998,8 @@ pub async fn handle_callback(
                     bot,
                     chat_id,
                     message_id,
-                    "💰 *Budget USD*\nSets how much the bot should use. Size becomes ~50% of budget (at least *$10* when budget is *$10+*), max inventory becomes the full budget, and max loss becomes *15%* of budget. You can still override Size, Inventory, and Max Loss afterwards.",
-                    preset_keyboard("mm:bud", &["20", "50", "100", "200", "500"], "mm:budc"),
+                    "💰 *Budget USD*\nSets how much the bot should use. Size becomes ~50% of budget (at least *$10* when budget is *$10+*), max inventory becomes the full budget, and session/daily loss become *15%* of budget. Advanced overrides still work afterwards.",
+                    preset_keyboard("mm:bud", &["20", "50", "100", "200", "500"], "mm:budc", "mm:panel"),
                 )
                 .await?;
             }
@@ -735,63 +1013,293 @@ pub async fn handle_callback(
             }
         }
         "mm:sz" => {
-            edit_or_send(
+            prompt_advanced_field(
                 bot,
                 chat_id,
                 message_id,
                 "💵 *Order size USD*\nMainnet markets currently require at least *$10* notional.",
-                preset_keyboard("mm:sz", &["5", "10", "15", "20"], "mm:szc"),
-            )
-            .await?;
-        }
-        "mm:sp" => {
-            edit_or_send(
-                bot,
-                chat_id,
-                message_id,
-                "📏 *Spread from mid, in bps*",
-                preset_keyboard("mm:sp", &["1", "2", "5", "10"], "mm:spc"),
+                "mm:sz",
+                &["10", "25", "50", "100"],
+                "mm:szc",
             )
             .await?;
         }
         "mm:inv" => {
-            edit_or_send(
+            prompt_advanced_field(
                 bot,
                 chat_id,
                 message_id,
                 "📦 *Max inventory USD*",
-                preset_keyboard("mm:inv", &["10", "20", "40"], "mm:invc"),
+                "mm:inv",
+                &["20", "50", "100", "200"],
+                "mm:invc",
             )
             .await?;
         }
         "mm:loss" => {
-            edit_or_send(
+            prompt_advanced_field(
                 bot,
                 chat_id,
                 message_id,
-                "🛑 *Max loss / stop-loss USD*\nYou can override this up to *100%* of Budget if you want to risk the full amount.",
-                preset_keyboard("mm:loss", &["2", "3", "5"], "mm:lossc"),
+                "🛑 *Session loss USD*\nYou can override this up to *100%* of Budget.",
+                "mm:loss",
+                &["3", "7.5", "15", "30"],
+                "mm:lossc",
+            )
+            .await?;
+        }
+        "mm:dloss" => {
+            prompt_advanced_field(
+                bot,
+                chat_id,
+                message_id,
+                "📅 *Daily loss USD*\nRolling UTC-day drawdown. Override up to *100%* of Budget.",
+                "mm:dloss",
+                &["3", "7.5", "15", "30"],
+                "mm:dlossc",
+            )
+            .await?;
+        }
+        "mm:entry" => {
+            prompt_advanced_field(
+                bot,
+                chat_id,
+                message_id,
+                "📈 *Entry edge, in bps*",
+                "mm:entry",
+                &["0.5", "1", "1.5", "2"],
+                "mm:entryc",
+            )
+            .await?;
+        }
+        "mm:exit" => {
+            prompt_advanced_field(
+                bot,
+                chat_id,
+                message_id,
+                "📉 *Exit edge, in bps*\nNegative values flatten more aggressively at the touch.",
+                "mm:exit",
+                &["-2", "-1", "0", "0.5"],
+                "mm:exitc",
+            )
+            .await?;
+        }
+        "mm:skew" => {
+            prompt_advanced_field(
+                bot,
+                chat_id,
+                message_id,
+                "↔️ *Inventory skew at max, in bps*",
+                "mm:skew",
+                &["0", "1.5", "3", "5"],
+                "mm:skewc",
+            )
+            .await?;
+        }
+        "mm:sl" => {
+            prompt_advanced_field(
+                bot,
+                chat_id,
+                message_id,
+                "🎯 *Per-position stop-loss, in bps*\n0 turns the stop off.",
+                "mm:sl",
+                &["0", "10", "15", "25"],
+                "mm:slc",
+            )
+            .await?;
+        }
+        "mm:bnc" => {
+            prompt_advanced_field(
+                bot,
+                chat_id,
+                message_id,
+                "🛡 *Cancel on Binance move, in bps*\n0 turns this shield off.",
+                "mm:bnc",
+                &["0", "0.5", "1", "2"],
+                "mm:bncc",
+            )
+            .await?;
+        }
+        "mm:fast" => {
+            prompt_advanced_field(
+                bot,
+                chat_id,
+                message_id,
+                "⚡ *Fast-move pull, in bps over 1.5s*\n0 turns this shield off.",
+                "mm:fast",
+                &["0", "2", "4", "8"],
+                "mm:fastc",
+            )
+            .await?;
+        }
+        "mm:vol" => {
+            prompt_advanced_field(
+                bot,
+                chat_id,
+                message_id,
+                "🌪 *Volatility pause, 15-min range in bps*\n0 turns this guard off.",
+                "mm:vol",
+                &["0", "80", "100", "150"],
+                "mm:volc",
+            )
+            .await?;
+        }
+        "mm:trg" => {
+            prompt_advanced_field(
+                bot,
+                chat_id,
+                message_id,
+                "📐 *Trend guard, 15-min directional move in bps*\n0 turns this guard off.",
+                "mm:trg",
+                &["0", "10", "20", "40"],
+                "mm:trgc",
+            )
+            .await?;
+        }
+        "mm:trf" => {
+            prompt_advanced_field(
+                bot,
+                chat_id,
+                message_id,
+                "🌊 *Trend filter, 20s drift in bps*\n0 turns this filter off.",
+                "mm:trf",
+                &["0", "1", "2", "4"],
+                "mm:trfc",
+            )
+            .await?;
+        }
+        "mm:stale" => {
+            prompt_advanced_field(
+                bot,
+                chat_id,
+                message_id,
+                "🧊 *Stale quote cancel, in bps*\n0 turns this off.",
+                "mm:stale",
+                &["0", "0.3", "0.5", "1"],
+                "mm:stalec",
+            )
+            .await?;
+        }
+        "mm:rec" => {
+            prompt_advanced_field(
+                bot,
+                chat_id,
+                message_id,
+                "🎯 *Recenter min move, in bps*",
+                "mm:rec",
+                &["0.1", "0.3", "0.5", "1"],
+                "mm:recc",
             )
             .await?;
         }
         "mm:int" => {
+            prompt_advanced_field(
+                bot,
+                chat_id,
+                message_id,
+                "⏱ *Refresh interval, in seconds*",
+                "mm:int",
+                &["1", "2", "3", "5"],
+                "mm:intc",
+            )
+            .await?;
+        }
+        "mm:cd" => {
+            prompt_advanced_field(
+                bot,
+                chat_id,
+                message_id,
+                "⏳ *Queue rejump cooldown, in seconds*",
+                "mm:cd",
+                &["0", "2", "5", "10"],
+                "mm:cdc",
+            )
+            .await?;
+        }
+        "mm:to" => {
+            prompt_advanced_field(
+                bot,
+                chat_id,
+                message_id,
+                "📊 *Session turnover cap USD*\n0 turns the cap off.",
+                "mm:to",
+                &["0", "10000", "50000", "100000"],
+                "mm:toc",
+            )
+            .await?;
+        }
+        "mm:cost" => {
+            prompt_advanced_field(
+                bot,
+                chat_id,
+                message_id,
+                "💸 *Cost alert per $1M volume*\n0 turns the alert off.",
+                "mm:cost",
+                &["0", "5", "10", "20"],
+                "mm:costc",
+            )
+            .await?;
+        }
+        "mm:safe" => {
+            prompt_advanced_field(
+                bot,
+                chat_id,
+                message_id,
+                "♻️ *Safety revert per $1M volume*\n0 turns revert off. After warmup, Auto widens to the safety edge and tighter vol pause.",
+                "mm:safe",
+                &["0", "10", "20", "40"],
+                "mm:safec",
+            )
+            .await?;
+        }
+        "mm:view" => {
+            let params = state.mm.params().await;
             edit_or_send(
                 bot,
                 chat_id,
                 message_id,
-                "⏱ *Refresh interval*",
-                preset_keyboard("mm:int", &["3", "5", "10"], "mm:intc"),
+                &format_all_settings(&params),
+                InlineKeyboardMarkup::new(vec![vec![InlineKeyboardButton::callback(
+                    "⬅️ Back",
+                    "mm:adv",
+                )]]),
             )
             .await?;
         }
-        "mm:budc" | "mm:szc" | "mm:spc" | "mm:invc" | "mm:lossc" | "mm:intc" => {
+        "mm:reset" => {
+            if state.mm.is_running().await {
+                bot.send_message(chat_id, "Stop MM before resetting to Auto defaults.")
+                    .await?;
+            } else {
+                state.mm.inner.write().await.params.reset_to_auto_defaults();
+            }
+            show_advanced(bot, chat_id, message_id, user_id, &state).await?;
+        }
+        "mm:budc" | "mm:szc" | "mm:invc" | "mm:lossc" | "mm:dlossc" | "mm:entryc" | "mm:exitc"
+        | "mm:skewc" | "mm:slc" | "mm:bncc" | "mm:fastc" | "mm:volc" | "mm:trgc" | "mm:trfc"
+        | "mm:stalec" | "mm:recc" | "mm:intc" | "mm:cdc" | "mm:toc" | "mm:costc" | "mm:safec" => {
             let field = match data {
                 "mm:budc" => MmInputField::Budget,
                 "mm:szc" => MmInputField::OrderSize,
-                "mm:spc" => MmInputField::SpreadBps,
                 "mm:invc" => MmInputField::MaxInventory,
-                "mm:lossc" => MmInputField::MaxLoss,
-                _ => MmInputField::RefreshSecs,
+                "mm:lossc" => MmInputField::SessionLoss,
+                "mm:dlossc" => MmInputField::DailyLoss,
+                "mm:entryc" => MmInputField::EntryEdge,
+                "mm:exitc" => MmInputField::ExitEdge,
+                "mm:skewc" => MmInputField::InventorySkew,
+                "mm:slc" => MmInputField::StopLoss,
+                "mm:bncc" => MmInputField::BinanceMove,
+                "mm:fastc" => MmInputField::FastMove,
+                "mm:volc" => MmInputField::VolPause,
+                "mm:trgc" => MmInputField::TrendGuard,
+                "mm:trfc" => MmInputField::TrendFilter,
+                "mm:stalec" => MmInputField::StaleCancel,
+                "mm:recc" => MmInputField::Recenter,
+                "mm:intc" => MmInputField::Refresh,
+                "mm:cdc" => MmInputField::Cooldown,
+                "mm:toc" => MmInputField::Turnover,
+                "mm:costc" => MmInputField::CostAlert,
+                _ => MmInputField::SafetyRevert,
             };
             state.mm.set_input(chat_id, field).await;
             bot.send_message(chat_id, "Send the custom number now.")
@@ -799,15 +1307,9 @@ pub async fn handle_callback(
         }
         other => {
             if state.mm.is_running().await
-                && (other.starts_with("mm:m:")
-                    || other.starts_with("mm:bud:")
-                    || other.starts_with("mm:sz:")
-                    || other.starts_with("mm:sp:")
-                    || other.starts_with("mm:inv:")
-                    || other.starts_with("mm:loss:")
-                    || other.starts_with("mm:int:"))
+                && (other.starts_with("mm:m:") || other.starts_with("mm:bud:"))
             {
-                bot.send_message(chat_id, "Stop MM before changing settings.")
+                bot.send_message(chat_id, "Stop MM before changing market or budget.")
                     .await?;
                 return Ok(());
             }
@@ -818,36 +1320,50 @@ pub async fn handle_callback(
                 if let Some(n) = parse_positive(v) {
                     set_budget_and_show(bot, chat_id, message_id, user_id, &state, n).await?;
                 }
-            } else if let Some(v) = other.strip_prefix("mm:sz:") {
-                if let Some(n) = parse_positive(v) {
-                    state.mm.inner.write().await.params.order_size_usd = n;
+            } else if let Some((field, raw)) = parse_advanced_preset(other) {
+                if let Some(n) = parse_number(raw) {
+                    let mut guard = state.mm.inner.write().await;
+                    if let Err(e) = apply_field(&mut guard.params, field, n) {
+                        drop(guard);
+                        bot.send_message(chat_id, e).await?;
+                    }
                 }
-                show_panel(bot, chat_id, message_id, user_id, &state).await?;
-            } else if let Some(v) = other.strip_prefix("mm:sp:") {
-                if let Some(n) = parse_positive(v) {
-                    state.mm.inner.write().await.params.spread_bps = n;
-                }
-                show_panel(bot, chat_id, message_id, user_id, &state).await?;
-            } else if let Some(v) = other.strip_prefix("mm:inv:") {
-                if let Some(n) = parse_positive(v) {
-                    state.mm.inner.write().await.params.max_inventory_usd = n;
-                }
-                show_panel(bot, chat_id, message_id, user_id, &state).await?;
-            } else if let Some(v) = other.strip_prefix("mm:loss:") {
-                if let Some(n) = parse_positive(v) {
-                    state.mm.inner.write().await.params.max_loss_usd = n;
-                }
-                show_panel(bot, chat_id, message_id, user_id, &state).await?;
-            } else if let Some(v) = other.strip_prefix("mm:int:") {
-                if let Some(n) = parse_positive(v) {
-                    state.mm.inner.write().await.params.refresh_secs =
-                        n.round().clamp(2.0, 60.0) as u64;
-                }
-                show_panel(bot, chat_id, message_id, user_id, &state).await?;
+                show_advanced(bot, chat_id, message_id, user_id, &state).await?;
             }
         }
     }
     Ok(())
+}
+
+fn parse_advanced_preset(data: &str) -> Option<(MmInputField, &str)> {
+    const PREFIXES: &[(&str, MmInputField)] = &[
+        ("mm:sz:", MmInputField::OrderSize),
+        ("mm:inv:", MmInputField::MaxInventory),
+        ("mm:loss:", MmInputField::SessionLoss),
+        ("mm:dloss:", MmInputField::DailyLoss),
+        ("mm:entry:", MmInputField::EntryEdge),
+        ("mm:exit:", MmInputField::ExitEdge),
+        ("mm:skew:", MmInputField::InventorySkew),
+        ("mm:sl:", MmInputField::StopLoss),
+        ("mm:bnc:", MmInputField::BinanceMove),
+        ("mm:fast:", MmInputField::FastMove),
+        ("mm:vol:", MmInputField::VolPause),
+        ("mm:trg:", MmInputField::TrendGuard),
+        ("mm:trf:", MmInputField::TrendFilter),
+        ("mm:stale:", MmInputField::StaleCancel),
+        ("mm:rec:", MmInputField::Recenter),
+        ("mm:int:", MmInputField::Refresh),
+        ("mm:cd:", MmInputField::Cooldown),
+        ("mm:to:", MmInputField::Turnover),
+        ("mm:cost:", MmInputField::CostAlert),
+        ("mm:safe:", MmInputField::SafetyRevert),
+    ];
+    for (prefix, field) in PREFIXES {
+        if let Some(raw) = data.strip_prefix(prefix) {
+            return Some((*field, raw));
+        }
+    }
+    None
 }
 
 fn matching_order<'a>(
@@ -871,16 +1387,17 @@ async fn sync_side(
     resting: Option<&OpenLimitOrder>,
     tick: f64,
     lot: f64,
-) -> Result<Option<String>, String> {
+    allow_replace: bool,
+) -> Result<(Option<String>, bool), String> {
     match (target, resting) {
         (None, Some(resting)) => {
             trading
                 .cancel_mm_order_by_id(account_id, key, market_id, resting.order_id)
                 .await
                 .map_err(|e| e.to_string())?;
-            Ok(None)
+            Ok((None, true))
         }
-        (None, None) => Ok(None),
+        (None, None) => Ok((None, false)),
         (Some(target), Some(resting))
             if !should_replace_quote(
                 resting.price,
@@ -891,8 +1408,15 @@ async fn sync_side(
                 lot,
             ) =>
         {
-            Ok(Some(format!("{} @ {}", target.qty_str, target.price_str)))
+            Ok((
+                Some(format!("{} @ {}", target.qty_str, target.price_str)),
+                false,
+            ))
         }
+        (Some(target), Some(_)) if !allow_replace => Ok((
+            resting.map(|r| format!("{} @ {}", r.remaining_quantity.max(r.quantity), r.price)),
+            false,
+        )),
         (Some(target), maybe_resting) => {
             if let Some(resting) = maybe_resting {
                 trading
@@ -915,7 +1439,10 @@ async fn sync_side(
             if !res.success {
                 return Err(res.error_msg.unwrap_or_else(|| "MM order rejected".into()));
             }
-            Ok(Some(format!("{} @ {}", target.qty_str, target.price_str)))
+            Ok((
+                Some(format!("{} @ {}", target.qty_str, target.price_str)),
+                true,
+            ))
         }
     }
 }
@@ -933,6 +1460,7 @@ async fn halt_with_alert(
     {
         let mut guard = state.mm.inner.write().await;
         guard.status.running = false;
+        guard.status.paused = false;
         guard.status.last_status = reason.to_string();
         guard.status.bid = None;
         guard.status.ask = None;
@@ -951,8 +1479,34 @@ async fn halt_with_alert(
         .await;
 }
 
+async fn poll_reference(
+    state: &BotState,
+    trading: &TradingClient,
+    params: &MmParams,
+    real_mid: f64,
+) -> (f64, bool, String) {
+    let base = trading
+        .market_info(&params.market_id)
+        .map(|m| m.base_asset)
+        .unwrap_or_else(|| params.short_name.to_ascii_uppercase());
+    if let Some(symbol) = binance_symbol_for_base(&base) {
+        if let Some(quote) = fetch_binance_mid(&state.mm.http, &symbol).await {
+            return (quote.mid, true, format!("Binance {symbol}"));
+        }
+        if real_mid > 0.0 {
+            return (
+                real_mid,
+                false,
+                format!("Real mid (Binance {symbol} unavailable)"),
+            );
+        }
+    }
+    (real_mid, false, "Real mid".into())
+}
+
 async fn run_mm_loop(bot: Bot, state: Arc<BotState>, mut stop_rx: watch::Receiver<bool>) {
     let mut consecutive_errors = 0u32;
+    let mut last_quote_ms = 0i64;
     loop {
         if *stop_rx.borrow() {
             break;
@@ -987,76 +1541,170 @@ async fn run_mm_loop(bot: Bot, state: Arc<BotState>, mut stop_rx: watch::Receive
         let Some(chat_id) = chat_id else { break };
         let trading = state.client(network).clone();
         let key = user_key.as_ref().map(|k| k.as_str());
+        let now_ms = chrono::Utc::now().timestamp_millis();
 
-        let tick_result = mm_tick(
-            &trading,
-            &params,
-            &account_id,
-            indexer_id.as_deref(),
-            key,
-            started_at_ms,
-            start_equity,
-        )
-        .await;
+        let book_mid = trading
+            .fetch_top_of_book(&params.market_id)
+            .await
+            .map(|b| b.mid())
+            .unwrap_or(0.0);
+        let (ref_mid, using_binance, feed_label) =
+            poll_reference(&state, &trading, &params, book_mid).await;
 
-        match tick_result {
-            Ok(update) => {
-                consecutive_errors = 0;
-                if let Some(reason) = update.halt_reason.clone() {
-                    halt_with_alert(
-                        &bot,
-                        &state,
-                        chat_id,
-                        network,
-                        &account_id,
-                        key,
-                        &params.market_id,
-                        &reason,
-                    )
-                    .await;
-                    break;
-                }
+        let shield = {
+            let mut guard = state.mm.inner.write().await;
+            if ref_mid > 0.0 {
+                guard.window.push(now_ms, ref_mid);
+            }
+            guard.using_binance = using_binance;
+            guard.status.feed_label = feed_label;
+            let effective = apply_safety_revert(&guard.params, guard.safety_reverted);
+            evaluate_shield(
+                &guard.window,
+                now_ms,
+                &effective,
+                guard.quote_ref_price,
+                ref_mid,
+                using_binance,
+                guard.fast_move_until_ms,
+            )
+        };
+
+        if shield.fast_move {
+            let until = now_ms + (FAST_MOVE_COOLDOWN_S * 1000.0) as i64;
+            {
                 let mut guard = state.mm.inner.write().await;
-                if guard.status.running {
-                    guard.status.bid = update.bid;
-                    guard.status.ask = update.ask;
-                    guard.status.position_qty = update.position_qty;
-                    guard.status.position_usd = update.position_usd;
-                    guard.status.session_volume = update.session_volume;
-                    guard.status.fills = update.fills;
-                    guard.status.current_equity = update.current_equity;
-                    guard.status.last_status = update.last_status;
+                if now_ms >= guard.fast_move_until_ms {
+                    guard.fast_move_until_ms = until;
                 }
             }
-            Err(err) => {
-                consecutive_errors = consecutive_errors.saturating_add(1);
-                error!(error = %err, consecutive_errors, "MM tick failed");
-                {
+            let _ = trading
+                .cancel_mm_market_orders(&account_id, key, &params.market_id)
+                .await;
+        } else if shield.pause_all || shield.cancel_on_move {
+            let _ = trading
+                .cancel_mm_market_orders(&account_id, key, &params.market_id)
+                .await;
+        }
+
+        let refresh_ms = params.refresh_duration_ms() as i64;
+        let quote_due = last_quote_ms == 0
+            || now_ms - last_quote_ms >= refresh_ms
+            || shield.cancel_on_move
+            || shield.fast_move
+            || shield.pause_all;
+
+        if quote_due {
+            last_quote_ms = now_ms;
+            let tick_result = mm_tick(
+                &state,
+                &trading,
+                &params,
+                &account_id,
+                indexer_id.as_deref(),
+                key,
+                started_at_ms,
+                start_equity,
+                ref_mid,
+                using_binance,
+                &shield,
+            )
+            .await;
+
+            match tick_result {
+                Ok(update) => {
+                    consecutive_errors = 0;
+                    if let Some(alert) = update.cost_alert.clone() {
+                        let already = {
+                            let mut guard = state.mm.inner.write().await;
+                            let was = guard.cost_alerted;
+                            guard.cost_alerted = true;
+                            was
+                        };
+                        if !already {
+                            let _ = bot
+                                .send_message(chat_id, format!("⚠️ *MM cost alert*\n\n{alert}"))
+                                .parse_mode(ParseMode::Markdown)
+                                .await;
+                        }
+                    }
+                    if let Some(reason) = update.halt_reason.clone() {
+                        halt_with_alert(
+                            &bot,
+                            &state,
+                            chat_id,
+                            network,
+                            &account_id,
+                            key,
+                            &params.market_id,
+                            &reason,
+                        )
+                        .await;
+                        break;
+                    }
                     let mut guard = state.mm.inner.write().await;
-                    guard.status.last_status = format!("Error: {err}");
+                    if guard.status.running {
+                        guard.status.bid = update.bid;
+                        guard.status.ask = update.ask;
+                        guard.status.position_qty = update.position_qty;
+                        guard.status.position_usd = update.position_usd;
+                        guard.status.session_volume = update.session_volume;
+                        guard.status.fills = update.fills;
+                        guard.status.current_equity = update.current_equity;
+                        guard.status.last_status = update.last_status;
+                        guard.status.paused = update.paused;
+                        guard.status.pause_reason = update.pause_reason;
+                        guard.status.cost_per_m = update.cost_per_m;
+                        if update.replaced {
+                            guard.last_replace_ms = now_ms;
+                            guard.quote_ref_price = ref_mid;
+                        } else if guard.quote_ref_price <= 0.0 && ref_mid > 0.0 {
+                            guard.quote_ref_price = ref_mid;
+                        }
+                        if update.safety_reverted {
+                            guard.safety_reverted = true;
+                        }
+                    }
                 }
-                if circuit_breaker_tripped(consecutive_errors) {
-                    halt_with_alert(
-                        &bot,
-                        &state,
-                        chat_id,
-                        network,
-                        &account_id,
-                        key,
-                        &params.market_id,
-                        &format!(
-                            "Circuit breaker: {consecutive_errors} consecutive exchange errors. Last error: {err}"
-                        ),
-                    )
-                    .await;
-                    break;
+                Err(err) => {
+                    consecutive_errors = consecutive_errors.saturating_add(1);
+                    error!(error = %err, consecutive_errors, "MM tick failed");
+                    {
+                        let mut guard = state.mm.inner.write().await;
+                        guard.status.last_status = format!("Error: {err}");
+                    }
+                    if circuit_breaker_tripped(consecutive_errors) {
+                        halt_with_alert(
+                            &bot,
+                            &state,
+                            chat_id,
+                            network,
+                            &account_id,
+                            key,
+                            &params.market_id,
+                            &format!(
+                                "Circuit breaker: {consecutive_errors} consecutive exchange errors. Last error: {err}"
+                            ),
+                        )
+                        .await;
+                        break;
+                    }
+                }
+            }
+        } else if shield.pause_all || shield.reason.is_some() {
+            let mut guard = state.mm.inner.write().await;
+            if guard.status.running {
+                guard.status.paused = shield.pause_all || shield.pause_entries;
+                guard.status.pause_reason = shield.reason.clone().unwrap_or_default();
+                if shield.pause_all {
+                    guard.status.bid = None;
+                    guard.status.ask = None;
                 }
             }
         }
 
-        let refresh = Duration::from_secs(params.refresh_secs.max(2));
         tokio::select! {
-            _ = tokio::time::sleep(refresh) => {}
+            _ = tokio::time::sleep(Duration::from_millis(SHIELD_POLL_MS)) => {}
             _ = stop_rx.changed() => {
                 if *stop_rx.borrow() {
                     break;
@@ -1065,7 +1713,6 @@ async fn run_mm_loop(bot: Bot, state: Arc<BotState>, mut stop_rx: watch::Receive
         }
     }
 
-    // Best-effort cancel if the loop exited while orders might still rest.
     let guard = state.mm.inner.read().await;
     if let Some(network) = guard.status.network {
         let key = guard.user_key.as_ref().map(|k| k.as_str());
@@ -1088,9 +1735,16 @@ struct TickUpdate {
     current_equity: f64,
     last_status: String,
     halt_reason: Option<String>,
+    paused: bool,
+    pause_reason: String,
+    cost_per_m: Option<f64>,
+    cost_alert: Option<String>,
+    replaced: bool,
+    safety_reverted: bool,
 }
 
 async fn mm_tick(
+    state: &BotState,
     trading: &TradingClient,
     params: &MmParams,
     account_id: &str,
@@ -1098,6 +1752,9 @@ async fn mm_tick(
     key: Option<&str>,
     started_at_ms: i64,
     start_equity: f64,
+    ref_mid: f64,
+    _using_binance: bool,
+    shield: &ShieldDecision,
 ) -> Result<TickUpdate, String> {
     let markets = trading.get_markets().await;
     let market = markets
@@ -1111,7 +1768,26 @@ async fn mm_tick(
         .get_user_balance(account_id, indexer_id)
         .await
         .map_err(|e| e.to_string())?;
-    if drawdown_triggered(start_equity, balance.total_equity, params.max_loss_usd) {
+
+    let (effective, last_replace_ms, quote_ref_price, day_start, utc_day, safety_reverted) = {
+        let mut guard = state.mm.inner.write().await;
+        let today = chrono::Utc::now().format("%Y-%m-%d").to_string();
+        if guard.utc_day != today {
+            guard.utc_day = today.clone();
+            guard.day_start_equity = balance.total_equity;
+        }
+        (
+            apply_safety_revert(&guard.params, guard.safety_reverted),
+            guard.last_replace_ms,
+            guard.quote_ref_price,
+            guard.day_start_equity,
+            guard.utc_day.clone(),
+            guard.safety_reverted,
+        )
+    };
+    let _ = utc_day;
+
+    if drawdown_triggered(start_equity, balance.total_equity, effective.max_loss_usd) {
         return Ok(TickUpdate {
             bid: None,
             ask: None,
@@ -1120,11 +1796,39 @@ async fn mm_tick(
             session_volume: 0.0,
             fills: 0,
             current_equity: balance.total_equity,
-            last_status: "Drawdown stop".into(),
+            last_status: "Session drawdown stop".into(),
             halt_reason: Some(format!(
-                "Max loss hit: start equity ${:.2}, now ${:.2}, limit ${:.2}.",
-                start_equity, balance.total_equity, params.max_loss_usd
+                "Session loss hit: start equity ${:.2}, now ${:.2}, limit ${:.2}.",
+                start_equity, balance.total_equity, effective.max_loss_usd
             )),
+            paused: false,
+            pause_reason: String::new(),
+            cost_per_m: None,
+            cost_alert: None,
+            replaced: false,
+            safety_reverted,
+        });
+    }
+    if drawdown_triggered(day_start, balance.total_equity, effective.daily_loss_usd) {
+        return Ok(TickUpdate {
+            bid: None,
+            ask: None,
+            position_qty: 0.0,
+            position_usd: 0.0,
+            session_volume: 0.0,
+            fills: 0,
+            current_equity: balance.total_equity,
+            last_status: "Daily drawdown stop".into(),
+            halt_reason: Some(format!(
+                "Daily loss hit: day start equity ${:.2}, now ${:.2}, limit ${:.2}.",
+                day_start, balance.total_equity, effective.daily_loss_usd
+            )),
+            paused: false,
+            pause_reason: String::new(),
+            cost_per_m: None,
+            cost_alert: None,
+            replaced: false,
+            safety_reverted,
         });
     }
 
@@ -1145,29 +1849,138 @@ async fn mm_tick(
         .and_then(|p| p.mark_price)
         .filter(|p| *p > 0.0)
         .unwrap_or_else(|| book.mid());
-    let plan: QuotePlan = build_quote_plan(book, signed_qty, mark, params, rules);
+    let entry = position
+        .as_ref()
+        .and_then(|p| p.entry_price)
+        .filter(|p| *p > 0.0)
+        .unwrap_or(mark);
 
+    if position_stop_triggered(
+        signed_qty,
+        entry,
+        mark,
+        effective.stop_loss_bps,
+        rules.lot(),
+    ) {
+        trading
+            .cancel_mm_market_orders(account_id, key, &params.market_id)
+            .await
+            .map_err(|e| e.to_string())?;
+        let is_buy = signed_qty < 0.0;
+        let (qty_str, qty) =
+            mm::floor_qty_to_lot(signed_qty.abs(), rules.lot(), rules.size_decimals);
+        if qty > 0.0 {
+            let (px_str, _) =
+                stop_exit_price(book, is_buy, market.trading_bound, rules.price_decimals);
+            let res = trading
+                .place_mm_stop_exit(
+                    account_id,
+                    key,
+                    &params.market_id,
+                    is_buy,
+                    &qty_str,
+                    &px_str,
+                )
+                .await
+                .map_err(|e| e.to_string())?;
+            if !res.success {
+                warn!(
+                    error = res.error_msg.as_deref().unwrap_or("stop exit rejected"),
+                    "MM stop-loss exit was rejected"
+                );
+            }
+        }
+        return Ok(TickUpdate {
+            bid: None,
+            ask: None,
+            position_qty: signed_qty,
+            position_usd: signed_qty.abs() * mark,
+            session_volume: 0.0,
+            fills: 0,
+            current_equity: balance.total_equity,
+            last_status: format!(
+                "Stop-loss exit: position moved {:.1} bps against entry",
+                effective.stop_loss_bps
+            ),
+            halt_reason: None,
+            paused: true,
+            pause_reason: "stop-loss exit".into(),
+            cost_per_m: None,
+            cost_alert: None,
+            replaced: true,
+            safety_reverted,
+        });
+    }
+
+    let vol_10s = {
+        let guard = state.mm.inner.read().await;
+        guard
+            .window
+            .range_bps(chrono::Utc::now().timestamp_millis(), mm::VOL_10S_WINDOW_S)
+    };
+    let reference = if ref_mid > 0.0 { ref_mid } else { book.mid() };
+    let plan: QuotePlan = build_quote_plan(
+        book, signed_qty, mark, reference, &effective, rules, shield, vol_10s,
+    );
+
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    let force = shield.cancel_on_move || shield.fast_move || shield.pause_all;
+    let recenter = should_recenter(quote_ref_price, reference, &effective, force);
     let orders = trading
         .get_user_open_orders(account_id, None, indexer_id)
         .await
         .map_err(|e| e.to_string())?;
     let resting_bid = matching_order(&orders, &params.market_id, true);
     let resting_ask = matching_order(&orders, &params.market_id, false);
+    let quotes_fresh = match (&plan.bid, resting_bid) {
+        (Some(t), Some(r)) => !should_replace_quote(
+            r.price,
+            r.remaining_quantity.max(r.quantity),
+            t.price,
+            t.qty,
+            rules.tick(),
+            rules.lot(),
+        ),
+        (None, None) => true,
+        _ => false,
+    } && match (&plan.ask, resting_ask) {
+        (Some(t), Some(r)) => !should_replace_quote(
+            r.price,
+            r.remaining_quantity.max(r.quantity),
+            t.price,
+            t.qty,
+            rules.tick(),
+            rules.lot(),
+        ),
+        (None, None) => true,
+        _ => false,
+    };
+    let cooldown_block = queue_rejump_blocked(
+        last_replace_ms,
+        now_ms,
+        effective.queue_rejump_cooldown_s,
+        quotes_fresh,
+    );
+    let allow_replace = force || (recenter && !cooldown_block);
 
-    // Inventory-mode changes cancel the side that should no longer rest.
-    if plan.mode == QuoteMode::FlattenLong {
+    if plan.mode == QuoteMode::FlattenLong || plan.bid.is_none() {
         if let Some(bid) = resting_bid {
-            trading
-                .cancel_mm_order_by_id(account_id, key, &params.market_id, bid.order_id)
-                .await
-                .map_err(|e| e.to_string())?;
+            if plan.bid.is_none() {
+                trading
+                    .cancel_mm_order_by_id(account_id, key, &params.market_id, bid.order_id)
+                    .await
+                    .map_err(|e| e.to_string())?;
+            }
         }
-    } else if plan.mode == QuoteMode::FlattenShort {
+    }
+    if plan.mode == QuoteMode::FlattenShort || plan.ask.is_none() {
         if let Some(ask) = resting_ask {
-            trading
-                .cancel_mm_order_by_id(account_id, key, &params.market_id, ask.order_id)
-                .await
-                .map_err(|e| e.to_string())?;
+            if plan.ask.is_none() {
+                trading
+                    .cancel_mm_order_by_id(account_id, key, &params.market_id, ask.order_id)
+                    .await
+                    .map_err(|e| e.to_string())?;
+            }
         }
     }
 
@@ -1177,7 +1990,7 @@ async fn mm_tick(
         .unwrap_or(orders);
     let resting_bid = matching_order(&orders, &params.market_id, true);
 
-    let bid = sync_side(
+    let (bid, bid_replaced) = sync_side(
         trading,
         account_id,
         key,
@@ -1187,15 +2000,15 @@ async fn mm_tick(
         resting_bid,
         rules.tick(),
         rules.lot(),
+        allow_replace,
     )
     .await?;
-    // Re-read after a possible cancel-all inside sync_side.
     let orders = trading
         .get_user_open_orders(account_id, None, indexer_id)
         .await
         .unwrap_or_default();
     let resting_ask = matching_order(&orders, &params.market_id, false);
-    let ask = sync_side(
+    let (ask, ask_replaced) = sync_side(
         trading,
         account_id,
         key,
@@ -1205,6 +2018,7 @@ async fn mm_tick(
         resting_ask,
         rules.tick(),
         rules.lot(),
+        allow_replace,
     )
     .await?;
 
@@ -1222,15 +2036,73 @@ async fn mm_tick(
                         .starts_with(&market.base_asset.to_uppercase()))
         })
         .collect();
-    let session_volume = session_fills.iter().map(|f| f.notional).sum();
+    let session_volume = session_fills.iter().map(|f| f.notional).sum::<f64>();
     let fills = session_fills.len() as u64;
+    let session_pnl = balance.total_equity - start_equity;
+    let cost_m = cost_per_million(session_pnl, session_volume);
 
+    if effective.turnover_cap_usd > 0.0 && session_volume + 1e-9 >= effective.turnover_cap_usd {
+        return Ok(TickUpdate {
+            bid: None,
+            ask: None,
+            position_qty: signed_qty,
+            position_usd: signed_qty.abs() * mark,
+            session_volume,
+            fills,
+            current_equity: balance.total_equity,
+            last_status: "Turnover cap reached".into(),
+            halt_reason: Some(format!(
+                "Session turnover cap hit: ${:.2} of ${:.2}.",
+                session_volume, effective.turnover_cap_usd
+            )),
+            paused: false,
+            pause_reason: String::new(),
+            cost_per_m: cost_m,
+            cost_alert: None,
+            replaced: true,
+            safety_reverted,
+        });
+    }
+
+    let mut reverted_now = safety_reverted;
+    if safety_revert_ready(
+        started_at_ms,
+        now_ms,
+        session_volume,
+        cost_m,
+        effective.safety_revert_per_m,
+    ) {
+        reverted_now = true;
+    }
+
+    let cost_alert = match (cost_m, effective.cost_alert_per_m) {
+        (Some(cost), threshold) if threshold > 0.0 && cost + 1e-12 >= threshold => Some(format!(
+            "Cost / $1M vol is ${cost:.2}, above the ${threshold:.2} alert."
+        )),
+        _ => None,
+    };
+
+    let paused = shield.pause_all || plan.mode == QuoteMode::Paused;
+    let pause_reason = if paused {
+        shield
+            .reason
+            .clone()
+            .or_else(|| plan.warning.clone())
+            .unwrap_or_else(|| "paused".into())
+    } else {
+        String::new()
+    };
     let mode_label = match plan.mode {
         QuoteMode::TwoSided => "Quoting both sides",
         QuoteMode::FlattenLong => "Flattening long inventory",
         QuoteMode::FlattenShort => "Flattening short inventory",
+        QuoteMode::Paused => "Quotes paused",
     };
-    let last_status = plan.warning.unwrap_or_else(|| mode_label.to_string());
+    let last_status = if reverted_now && !safety_reverted {
+        "Safety revert: wider Auto quotes".into()
+    } else {
+        plan.warning.unwrap_or_else(|| mode_label.to_string())
+    };
 
     Ok(TickUpdate {
         bid,
@@ -1242,5 +2114,11 @@ async fn mm_tick(
         current_equity: balance.total_equity,
         last_status,
         halt_reason: None,
+        paused,
+        pause_reason,
+        cost_per_m: cost_m,
+        cost_alert,
+        replaced: bid_replaced || ask_replaced || force,
+        safety_reverted: reverted_now,
     })
 }

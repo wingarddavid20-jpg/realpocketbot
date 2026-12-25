@@ -11,6 +11,7 @@ mod users;
 mod alerts;
 mod trading;
 mod mm;
+mod mm_feed;
 mod bot;
 
 use anyhow::Context;

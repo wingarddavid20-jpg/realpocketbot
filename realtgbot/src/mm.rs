@@ -1,8 +1,11 @@
 //! Admin market-maker quoting math, inventory flattening, and risk checks.
 //!
 //! These helpers are pure so unit tests can cover tick/lot rounding, post-only
-//! clamping, inventory caps, drawdown stops, and admin gating without talking
-//! to Telegram or the matching engine.
+//! clamping, Auto ("Best") edges, inventory skew, Binance-window guards,
+//! stop-loss triggers, cost/M, and admin gating without talking to Telegram
+//! or the matching engine.
+
+use std::collections::VecDeque;
 
 use crate::config::Network;
 
@@ -13,15 +16,43 @@ pub const ERROR_CIRCUIT_LIMIT: u32 = 5;
 pub const DEFAULT_BUDGET_USD: f64 = 20.0;
 /// Default order notional. Mainnet markets currently enforce a $10 minimum.
 pub const DEFAULT_ORDER_SIZE_USD: f64 = 10.0;
-pub const DEFAULT_SPREAD_BPS: f64 = 2.0;
 pub const DEFAULT_MAX_INVENTORY_USD: f64 = 20.0;
 pub const DEFAULT_MAX_LOSS_USD: f64 = 3.0;
-pub const DEFAULT_REFRESH_SECS: u64 = 5;
+pub const DEFAULT_DAILY_LOSS_USD: f64 = 3.0;
 pub const DEFAULT_MARKET: &str = "btc";
 /// Mainnet-style floor used when scaling order size from budget.
 pub const MIN_SCALED_ORDER_USD: f64 = 10.0;
 pub const ORDER_SIZE_BUDGET_FRACTION: f64 = 0.50;
 pub const MAX_LOSS_BUDGET_FRACTION: f64 = 0.15;
+
+pub const DEFAULT_ENTRY_EDGE_BPS: f64 = 0.5;
+pub const DEFAULT_EXIT_EDGE_BPS: f64 = -1.0;
+pub const DEFAULT_MAX_ENTRY_EDGE_BPS: f64 = 15.0;
+pub const DEFAULT_EXTRA_EDGE_PER_BP_10S_VOL: f64 = 0.0;
+pub const DEFAULT_INVENTORY_SKEW_BPS: f64 = 3.0;
+pub const DEFAULT_STALE_QUOTE_CANCEL_BPS: f64 = 0.5;
+pub const DEFAULT_CANCEL_ON_BINANCE_MOVE_BPS: f64 = 1.0;
+pub const DEFAULT_FAST_MOVE_BPS: f64 = 4.0;
+pub const DEFAULT_FAST_MOVE_WINDOW_S: f64 = 1.5;
+pub const DEFAULT_VOL_PAUSE_BPS: f64 = 100.0;
+pub const DEFAULT_VOL_PAUSE_WINDOW_S: f64 = 900.0;
+pub const DEFAULT_TREND_GUARD_BPS: f64 = 20.0;
+pub const DEFAULT_TREND_GUARD_WINDOW_S: f64 = 900.0;
+pub const DEFAULT_TREND_FILTER_BPS: f64 = 2.0;
+pub const DEFAULT_TREND_FILTER_WINDOW_S: f64 = 20.0;
+pub const DEFAULT_RECENTER_MIN_MOVE_BPS: f64 = 0.3;
+pub const DEFAULT_REFRESH_INTERVAL_S: f64 = 2.0;
+pub const DEFAULT_QUEUE_REJUMP_COOLDOWN_S: f64 = 5.0;
+pub const DEFAULT_STOP_LOSS_BPS: f64 = 15.0;
+pub const DEFAULT_TURNOVER_CAP_USD: f64 = 50_000.0;
+pub const DEFAULT_COST_ALERT_PER_M: f64 = 0.0;
+pub const DEFAULT_SAFETY_REVERT_PER_M: f64 = 0.0;
+pub const DEFAULT_SAFETY_REVERT_EDGE_BPS: f64 = 1.5;
+pub const DEFAULT_SAFETY_REVERT_VOL_PAUSE_BPS: f64 = 80.0;
+pub const PRICE_HISTORY_SECS: f64 = 900.0;
+pub const FAST_MOVE_COOLDOWN_S: f64 = 3.0;
+pub const SAFETY_REVERT_WARMUP_S: f64 = 60.0;
+pub const VOL_10S_WINDOW_S: f64 = 10.0;
 
 /// True when `ADMIN_USER_ID` is configured, which is required to expose MM.
 pub fn mm_feature_enabled(admin_user_id: Option<u64>) -> bool {
@@ -42,25 +73,95 @@ pub struct MmParams {
     /// Top-level USD budget the admin wants the bot to use for this session.
     pub budget_usd: f64,
     pub order_size_usd: f64,
-    pub spread_bps: f64,
     pub max_inventory_usd: f64,
     pub max_loss_usd: f64,
-    pub refresh_secs: u64,
+    pub daily_loss_usd: f64,
+    pub entry_edge_bps: f64,
+    pub exit_edge_bps: f64,
+    pub max_entry_edge_bps: f64,
+    pub extra_edge_per_bp_10s_vol: f64,
+    pub inventory_skew_bps: f64,
+    pub stale_quote_cancel_bps: f64,
+    pub cancel_on_binance_move_bps: f64,
+    pub fast_move_bps: f64,
+    pub fast_move_window_s: f64,
+    pub vol_pause_bps: f64,
+    pub vol_pause_window_s: f64,
+    pub trend_guard_bps: f64,
+    pub trend_guard_window_s: f64,
+    pub trend_filter_bps: f64,
+    pub trend_filter_window_s: f64,
+    pub recenter_min_move_bps: f64,
+    pub refresh_interval_s: f64,
+    pub queue_rejump_cooldown_s: f64,
+    pub stop_loss_bps: f64,
+    pub turnover_cap_usd: f64,
+    pub cost_alert_per_m: f64,
+    pub safety_revert_per_m: f64,
+    pub safety_revert_edge_bps: f64,
+    pub safety_revert_vol_pause_bps: f64,
 }
 
 impl Default for MmParams {
     fn default() -> Self {
+        Self::auto_defaults()
+    }
+}
+
+impl MmParams {
+    /// Auto ("Best") defaults. Market identity is left empty for the caller.
+    pub fn auto_defaults() -> Self {
         Self {
             market_id: String::new(),
             market_symbol: "BTC-USDT".into(),
             short_name: DEFAULT_MARKET.into(),
             budget_usd: DEFAULT_BUDGET_USD,
             order_size_usd: DEFAULT_ORDER_SIZE_USD,
-            spread_bps: DEFAULT_SPREAD_BPS,
             max_inventory_usd: DEFAULT_MAX_INVENTORY_USD,
             max_loss_usd: DEFAULT_MAX_LOSS_USD,
-            refresh_secs: DEFAULT_REFRESH_SECS,
+            daily_loss_usd: DEFAULT_DAILY_LOSS_USD,
+            entry_edge_bps: DEFAULT_ENTRY_EDGE_BPS,
+            exit_edge_bps: DEFAULT_EXIT_EDGE_BPS,
+            max_entry_edge_bps: DEFAULT_MAX_ENTRY_EDGE_BPS,
+            extra_edge_per_bp_10s_vol: DEFAULT_EXTRA_EDGE_PER_BP_10S_VOL,
+            inventory_skew_bps: DEFAULT_INVENTORY_SKEW_BPS,
+            stale_quote_cancel_bps: DEFAULT_STALE_QUOTE_CANCEL_BPS,
+            cancel_on_binance_move_bps: DEFAULT_CANCEL_ON_BINANCE_MOVE_BPS,
+            fast_move_bps: DEFAULT_FAST_MOVE_BPS,
+            fast_move_window_s: DEFAULT_FAST_MOVE_WINDOW_S,
+            vol_pause_bps: DEFAULT_VOL_PAUSE_BPS,
+            vol_pause_window_s: DEFAULT_VOL_PAUSE_WINDOW_S,
+            trend_guard_bps: DEFAULT_TREND_GUARD_BPS,
+            trend_guard_window_s: DEFAULT_TREND_GUARD_WINDOW_S,
+            trend_filter_bps: DEFAULT_TREND_FILTER_BPS,
+            trend_filter_window_s: DEFAULT_TREND_FILTER_WINDOW_S,
+            recenter_min_move_bps: DEFAULT_RECENTER_MIN_MOVE_BPS,
+            refresh_interval_s: DEFAULT_REFRESH_INTERVAL_S,
+            queue_rejump_cooldown_s: DEFAULT_QUEUE_REJUMP_COOLDOWN_S,
+            stop_loss_bps: DEFAULT_STOP_LOSS_BPS,
+            turnover_cap_usd: DEFAULT_TURNOVER_CAP_USD,
+            cost_alert_per_m: DEFAULT_COST_ALERT_PER_M,
+            safety_revert_per_m: DEFAULT_SAFETY_REVERT_PER_M,
+            safety_revert_edge_bps: DEFAULT_SAFETY_REVERT_EDGE_BPS,
+            safety_revert_vol_pause_bps: DEFAULT_SAFETY_REVERT_VOL_PAUSE_BPS,
         }
+    }
+
+    /// Restore Auto defaults while keeping the selected market and budget.
+    pub fn reset_to_auto_defaults(&mut self) {
+        let market_id = self.market_id.clone();
+        let market_symbol = self.market_symbol.clone();
+        let short_name = self.short_name.clone();
+        let budget = self.budget_usd;
+        *self = Self::auto_defaults();
+        self.market_id = market_id;
+        self.market_symbol = market_symbol;
+        self.short_name = short_name;
+        apply_budget(self, budget);
+    }
+
+    pub fn refresh_duration_ms(&self) -> u64 {
+        (self.refresh_interval_s.max(0.5) * 1000.0).round() as u64
     }
 }
 
@@ -129,6 +230,7 @@ pub enum QuoteMode {
     TwoSided,
     FlattenLong,
     FlattenShort,
+    Paused,
 }
 
 /// Target quotes for the current inventory state.
@@ -138,6 +240,137 @@ pub struct QuotePlan {
     pub bid: Option<QuoteOrder>,
     pub ask: Option<QuoteOrder>,
     pub warning: Option<String>,
+}
+
+/// One timestamped reference print kept for the rolling window.
+#[derive(Debug, Clone, Copy)]
+pub struct PriceSample {
+    pub ts_ms: i64,
+    pub price: f64,
+}
+
+/// In-memory rolling reference history, capped at [`PRICE_HISTORY_SECS`].
+#[derive(Debug, Clone, Default)]
+pub struct PriceWindow {
+    samples: VecDeque<PriceSample>,
+}
+
+impl PriceWindow {
+    pub fn new() -> Self {
+        Self {
+            samples: VecDeque::new(),
+        }
+    }
+
+    pub fn clear(&mut self) {
+        self.samples.clear();
+    }
+
+    pub fn len(&self) -> usize {
+        self.samples.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.samples.is_empty()
+    }
+
+    pub fn latest(&self) -> Option<PriceSample> {
+        self.samples.back().copied()
+    }
+
+    pub fn push(&mut self, ts_ms: i64, price: f64) {
+        if !(price > 0.0) {
+            return;
+        }
+        if let Some(last) = self.samples.back() {
+            if ts_ms < last.ts_ms {
+                return;
+            }
+        }
+        self.samples.push_back(PriceSample { ts_ms, price });
+        self.prune(ts_ms);
+    }
+
+    fn prune(&mut self, now_ms: i64) {
+        let cutoff = now_ms - (PRICE_HISTORY_SECS * 1000.0) as i64;
+        while self
+            .samples
+            .front()
+            .map(|s| s.ts_ms < cutoff)
+            .unwrap_or(false)
+        {
+            self.samples.pop_front();
+        }
+    }
+
+    fn samples_since(&self, now_ms: i64, window_s: f64) -> impl Iterator<Item = &PriceSample> {
+        let cutoff = now_ms - (window_s.max(0.0) * 1000.0) as i64;
+        self.samples.iter().filter(move |s| s.ts_ms >= cutoff)
+    }
+
+    /// Absolute move from the oldest print in `window_s` to the latest, in bps.
+    pub fn move_bps(&self, now_ms: i64, window_s: f64) -> Option<f64> {
+        let latest = self.latest()?;
+        let oldest = self.samples_since(now_ms, window_s).next()?;
+        if oldest.price <= 0.0 {
+            return None;
+        }
+        Some(((latest.price - oldest.price) / oldest.price) * 10_000.0)
+    }
+
+    /// High-low range over `window_s`, in bps of the latest price.
+    pub fn range_bps(&self, now_ms: i64, window_s: f64) -> Option<f64> {
+        let latest = self.latest()?;
+        if latest.price <= 0.0 {
+            return None;
+        }
+        let mut min = f64::MAX;
+        let mut max = 0.0_f64;
+        let mut n = 0usize;
+        for s in self.samples_since(now_ms, window_s) {
+            min = min.min(s.price);
+            max = max.max(s.price);
+            n += 1;
+        }
+        if n == 0 || min <= 0.0 {
+            return None;
+        }
+        Some(((max - min) / latest.price) * 10_000.0)
+    }
+
+    /// Max absolute excursion from the latest price inside `window_s`, in bps.
+    pub fn fast_move_bps(&self, now_ms: i64, window_s: f64) -> Option<f64> {
+        let latest = self.latest()?;
+        if latest.price <= 0.0 {
+            return None;
+        }
+        let mut max_move: f64 = 0.0;
+        let mut n = 0usize;
+        for s in self.samples_since(now_ms, window_s) {
+            if s.price > 0.0 {
+                let moved = ((latest.price - s.price) / s.price).abs() * 10_000.0;
+                max_move = max_move.max(moved);
+                n += 1;
+            }
+        }
+        if n == 0 {
+            None
+        } else {
+            Some(max_move)
+        }
+    }
+}
+
+/// Shield / pause decision derived from the rolling reference window.
+#[derive(Debug, Clone, Default)]
+pub struct ShieldDecision {
+    pub pause_all: bool,
+    pub pause_entries: bool,
+    pub pull_bid: bool,
+    pub pull_ask: bool,
+    pub fast_move: bool,
+    pub cancel_on_move: bool,
+    pub reason: Option<String>,
 }
 
 /// Floor `price` to a whole number of ticks, then format to `decimals`.
@@ -218,6 +451,13 @@ pub fn clamp_post_only_ask(ask: f64, book: TopOfBook, tick: f64, decimals: usize
     }
 }
 
+/// Bid/ask `edge_bps` away from `mid`. Negative edge quotes through mid.
+pub fn prices_from_edges(mid: f64, bid_edge_bps: f64, ask_edge_bps: f64) -> (f64, f64) {
+    let bid = mid * (1.0 - bid_edge_bps / 10_000.0);
+    let ask = mid * (1.0 + ask_edge_bps / 10_000.0);
+    (bid, ask)
+}
+
 /// Passive bid/ask `spread_bps` away from mid, then clamped to the live book.
 pub fn two_sided_quotes(
     book: TopOfBook,
@@ -228,9 +468,7 @@ pub fn two_sided_quotes(
         return (None, None);
     }
     let mid = book.mid();
-    let offset = (spread_bps.max(0.0) / 10_000.0) * mid;
-    let raw_bid = mid - offset;
-    let raw_ask = mid + offset;
+    let (raw_bid, raw_ask) = prices_from_edges(mid, spread_bps.max(0.0), spread_bps.max(0.0));
     let tick = rules.tick();
     (
         clamp_post_only_bid(raw_bid, book, tick, rules.price_decimals),
@@ -332,24 +570,76 @@ fn quote_from_price_qty(
     })
 }
 
-/// Build the 1-level quote plan for the current signed inventory.
-///
-/// `signed_qty` is positive for long, negative for short. Flattening starts as
-/// soon as inventory is at least one lot, so margin recycles quickly.
+/// Inventory ratio in `[0, 1]` against the configured max inventory.
+pub fn inventory_ratio(inventory_usd: f64, max_inventory_usd: f64) -> f64 {
+    if !(max_inventory_usd > 0.0) {
+        return 0.0;
+    }
+    (inventory_usd.abs() / max_inventory_usd).clamp(0.0, 1.0)
+}
+
+/// Entry and exit edges after inventory skew. Positive inventory is long.
+pub fn skewed_edges(
+    signed_qty: f64,
+    inventory_usd: f64,
+    params: &MmParams,
+    extra_entry_bps: f64,
+) -> (f64, f64, f64, f64) {
+    let entry = (params.entry_edge_bps + extra_entry_bps)
+        .max(0.0)
+        .min(params.max_entry_edge_bps.max(0.0));
+    let exit = params.exit_edge_bps;
+    let skew = params.inventory_skew_bps.max(0.0)
+        * inventory_ratio(inventory_usd, params.max_inventory_usd);
+    if signed_qty > 0.0 {
+        // Long: widen the adding bid, tighten the reducing ask.
+        (entry + skew, exit - skew, entry, exit)
+    } else if signed_qty < 0.0 {
+        // Short: widen the adding ask, tighten the reducing bid.
+        (exit - skew, entry + skew, entry, exit)
+    } else {
+        (entry, entry, entry, exit)
+    }
+}
+
+fn extra_entry_from_vol(params: &MmParams, vol_10s_bps: Option<f64>) -> f64 {
+    match vol_10s_bps {
+        Some(vol) if params.extra_edge_per_bp_10s_vol > 0.0 => {
+            params.extra_edge_per_bp_10s_vol * vol.max(0.0)
+        }
+        _ => 0.0,
+    }
+}
+
+/// Build the quote plan from a reference mid, inventory, and shield flags.
 pub fn build_quote_plan(
     book: TopOfBook,
     signed_qty: f64,
     mark_price: f64,
+    reference_mid: f64,
     params: &MmParams,
     rules: MmMarketRules,
+    shield: &ShieldDecision,
+    vol_10s_bps: Option<f64>,
 ) -> QuotePlan {
     let mut warning = min_notional_warning(params.order_size_usd, rules);
     if !book.is_valid() {
         return QuotePlan {
-            mode: QuoteMode::TwoSided,
+            mode: QuoteMode::Paused,
             bid: None,
             ask: None,
             warning: Some("Top of book is unavailable; quotes paused.".into()),
+        };
+    }
+    if shield.pause_all {
+        return QuotePlan {
+            mode: QuoteMode::Paused,
+            bid: None,
+            ask: None,
+            warning: shield
+                .reason
+                .clone()
+                .or_else(|| Some("Quotes paused.".into())),
         };
     }
 
@@ -358,46 +648,120 @@ pub fn build_quote_plan(
     } else {
         book.mid()
     };
+    let mid = if reference_mid > 0.0 {
+        reference_mid
+    } else {
+        book.mid()
+    };
     let inventory_usd = signed_qty.abs() * mark;
     let flatten_threshold = rules.lot();
-    let long = signed_qty > flatten_threshold;
-    let short = signed_qty < -flatten_threshold;
+    let long = signed_qty + 1e-12 >= flatten_threshold;
+    let short = signed_qty - 1e-12 <= -flatten_threshold;
+    let extra = extra_entry_from_vol(params, vol_10s_bps);
+    let (bid_edge, ask_edge, _, _) = skewed_edges(signed_qty, inventory_usd, params, extra);
+    let (raw_bid, raw_ask) = prices_from_edges(mid, bid_edge, ask_edge);
+    let tick = rules.tick();
+    let mut bid_px = clamp_post_only_bid(raw_bid, book, tick, rules.price_decimals);
+    let mut ask_px = clamp_post_only_ask(raw_ask, book, tick, rules.price_decimals);
 
     if long {
-        let ask_px = flatten_ask_price(book, rules);
-        let cap_qty = if mark > 0.0 {
-            params.max_inventory_usd / mark
-        } else {
-            signed_qty.abs()
-        };
-        let flatten_qty = signed_qty.abs().min(cap_qty.max(signed_qty.abs()));
+        // Aggressive reduce-only exit at the touch when the exit edge is inside.
+        if let Some(touch) = flatten_ask_price(book, rules) {
+            ask_px = Some(ask_px.map(|px| px.min(touch)).unwrap_or(touch));
+            if let Some(px) = ask_px {
+                ask_px = clamp_post_only_ask(px, book, tick, rules.price_decimals);
+            }
+        }
+    } else if short {
+        if let Some(touch) = flatten_bid_price(book, rules) {
+            bid_px = Some(bid_px.map(|px| px.max(touch)).unwrap_or(touch));
+            if let Some(px) = bid_px {
+                bid_px = clamp_post_only_bid(px, book, tick, rules.price_decimals);
+            }
+        }
+    }
+
+    let at_cap = inventory_usd + 1e-9 >= params.max_inventory_usd;
+    // Trend-filter pulls only apply to adding/entry quotes. Reduce-only exits stay up.
+    let pause_adding_bid = if short {
+        false
+    } else {
+        shield.pause_entries || shield.pull_bid || at_cap
+    };
+    let pause_adding_ask = if long {
+        false
+    } else {
+        shield.pause_entries || shield.pull_ask || at_cap
+    };
+
+    if at_cap && !long && !short {
+        warning = Some(format!(
+            "Inventory ${:.2} is at the ${:.2} cap; adding quotes paused.",
+            inventory_usd, params.max_inventory_usd
+        ));
+    }
+    if let Some(reason) = &shield.reason {
+        warning = Some(reason.clone());
+    }
+
+    if long {
+        let flatten_qty = signed_qty.abs();
         let ask = ask_px.and_then(|px| {
             let (_, qty) = ensure_min_qty(flatten_qty, px, rules, Some(signed_qty.abs()));
-            // Reduce-only flatten may be smaller than min notional if leftover dust;
-            // still quote the position size when it is at least one lot.
             let qty = if qty > 0.0 { qty } else { flatten_qty };
             quote_from_price_qty(px, qty.min(signed_qty.abs()), rules, true)
         });
+        let remaining_cap = (params.max_inventory_usd - inventory_usd).max(0.0);
+        let quote_usd = params.order_size_usd.min(remaining_cap.max(0.0));
+        let bid = if pause_adding_bid || quote_usd <= 0.0 {
+            None
+        } else {
+            bid_px.and_then(|px| {
+                let (_, raw) = qty_for_notional(quote_usd, px, rules);
+                let (_, qty) = ensure_min_qty(raw, px, rules, None);
+                quote_from_price_qty(px, qty, rules, false)
+            })
+        };
+        let mode = if bid.is_some() {
+            QuoteMode::TwoSided
+        } else {
+            QuoteMode::FlattenLong
+        };
         return QuotePlan {
-            mode: QuoteMode::FlattenLong,
-            bid: None,
+            mode,
+            bid,
             ask,
             warning,
         };
     }
 
     if short {
-        let bid_px = flatten_bid_price(book, rules);
         let flatten_qty = signed_qty.abs();
         let bid = bid_px.and_then(|px| {
             let (_, qty) = ensure_min_qty(flatten_qty, px, rules, Some(signed_qty.abs()));
             let qty = if qty > 0.0 { qty } else { flatten_qty };
             quote_from_price_qty(px, qty.min(signed_qty.abs()), rules, true)
         });
+        let remaining_cap = (params.max_inventory_usd - inventory_usd).max(0.0);
+        let quote_usd = params.order_size_usd.min(remaining_cap.max(0.0));
+        let ask = if pause_adding_ask || quote_usd <= 0.0 {
+            None
+        } else {
+            ask_px.and_then(|px| {
+                let (_, raw) = qty_for_notional(quote_usd, px, rules);
+                let (_, qty) = ensure_min_qty(raw, px, rules, None);
+                quote_from_price_qty(px, qty, rules, false)
+            })
+        };
+        let mode = if ask.is_some() {
+            QuoteMode::TwoSided
+        } else {
+            QuoteMode::FlattenShort
+        };
         return QuotePlan {
-            mode: QuoteMode::FlattenShort,
+            mode,
             bid,
-            ask: None,
+            ask,
             warning,
         };
     }
@@ -409,39 +773,45 @@ pub fn build_quote_plan(
         ));
     }
 
-    let (bid_px, ask_px) = two_sided_quotes(book, params.spread_bps, rules);
     let remaining_cap = (params.max_inventory_usd - inventory_usd).max(0.0);
     let quote_usd = params.order_size_usd.min(remaining_cap.max(0.0));
 
-    let bid = bid_px.and_then(|px| {
-        if quote_usd <= 0.0 {
-            return None;
-        }
-        let (_, raw) = qty_for_notional(quote_usd, px, rules);
-        let (_, qty) = ensure_min_qty(raw, px, rules, None);
-        if qty * px > remaining_cap + 1e-6 && remaining_cap > 0.0 {
-            let (_, capped) = qty_for_notional(remaining_cap, px, rules);
-            quote_from_price_qty(px, capped, rules, false)
-        } else {
-            quote_from_price_qty(px, qty, rules, false)
-        }
-    });
-    let ask = ask_px.and_then(|px| {
-        if quote_usd <= 0.0 {
-            return None;
-        }
-        let (_, raw) = qty_for_notional(quote_usd, px, rules);
-        let (_, qty) = ensure_min_qty(raw, px, rules, None);
-        if qty * px > remaining_cap + 1e-6 && remaining_cap > 0.0 {
-            let (_, capped) = qty_for_notional(remaining_cap, px, rules);
-            quote_from_price_qty(px, capped, rules, false)
-        } else {
-            quote_from_price_qty(px, qty, rules, false)
-        }
-    });
+    let bid = if pause_adding_bid || quote_usd <= 0.0 {
+        None
+    } else {
+        bid_px.and_then(|px| {
+            let (_, raw) = qty_for_notional(quote_usd, px, rules);
+            let (_, qty) = ensure_min_qty(raw, px, rules, None);
+            if qty * px > remaining_cap + 1e-6 && remaining_cap > 0.0 {
+                let (_, capped) = qty_for_notional(remaining_cap, px, rules);
+                quote_from_price_qty(px, capped, rules, false)
+            } else {
+                quote_from_price_qty(px, qty, rules, false)
+            }
+        })
+    };
+    let ask = if pause_adding_ask || quote_usd <= 0.0 {
+        None
+    } else {
+        ask_px.and_then(|px| {
+            let (_, raw) = qty_for_notional(quote_usd, px, rules);
+            let (_, qty) = ensure_min_qty(raw, px, rules, None);
+            if qty * px > remaining_cap + 1e-6 && remaining_cap > 0.0 {
+                let (_, capped) = qty_for_notional(remaining_cap, px, rules);
+                quote_from_price_qty(px, capped, rules, false)
+            } else {
+                quote_from_price_qty(px, qty, rules, false)
+            }
+        })
+    };
 
+    let mode = if bid.is_none() && ask.is_none() {
+        QuoteMode::Paused
+    } else {
+        QuoteMode::TwoSided
+    };
     QuotePlan {
-        mode: QuoteMode::TwoSided,
+        mode,
         bid,
         ask,
         warning,
@@ -461,6 +831,210 @@ pub fn should_replace_quote(
     let lot = lot.max(1e-12);
     (resting_price - target_price).abs() + 1e-12 >= tick
         || (resting_qty - target_qty).abs() + 1e-12 >= lot
+}
+
+/// Absolute reference move in bps between two prints.
+pub fn reference_move_bps(from_price: f64, to_price: f64) -> f64 {
+    if !(from_price > 0.0) || !(to_price > 0.0) {
+        return 0.0;
+    }
+    ((to_price - from_price) / from_price).abs() * 10_000.0
+}
+
+/// Cancel/reprice when the reference moved enough since the quote was priced.
+pub fn should_cancel_on_reference_move(
+    quote_ref_price: f64,
+    current_ref_price: f64,
+    params: &MmParams,
+    using_binance: bool,
+) -> bool {
+    let moved = reference_move_bps(quote_ref_price, current_ref_price);
+    if params.stale_quote_cancel_bps > 0.0 && moved + 1e-12 >= params.stale_quote_cancel_bps {
+        return true;
+    }
+    using_binance
+        && params.cancel_on_binance_move_bps > 0.0
+        && moved + 1e-12 >= params.cancel_on_binance_move_bps
+}
+
+/// Recenter only after the configured min move, unless a shield cancel fired.
+pub fn should_recenter(
+    quote_ref_price: f64,
+    current_ref_price: f64,
+    params: &MmParams,
+    force_cancel: bool,
+) -> bool {
+    if force_cancel {
+        return true;
+    }
+    if quote_ref_price <= 0.0 {
+        return true;
+    }
+    reference_move_bps(quote_ref_price, current_ref_price) + 1e-12 >= params.recenter_min_move_bps
+}
+
+/// Queue re-jump cooldown: skip churn when quotes are already fresh.
+pub fn queue_rejump_blocked(
+    last_replace_ms: i64,
+    now_ms: i64,
+    cooldown_s: f64,
+    quotes_are_fresh: bool,
+) -> bool {
+    if !quotes_are_fresh || cooldown_s <= 0.0 || last_replace_ms <= 0 {
+        return false;
+    }
+    let elapsed_s = (now_ms - last_replace_ms) as f64 / 1000.0;
+    elapsed_s + 1e-12 < cooldown_s
+}
+
+/// Evaluate rolling-window shields. `0` disables a numeric guard.
+pub fn evaluate_shield(
+    window: &PriceWindow,
+    now_ms: i64,
+    params: &MmParams,
+    quote_ref_price: f64,
+    current_ref_price: f64,
+    using_binance: bool,
+    fast_move_until_ms: i64,
+) -> ShieldDecision {
+    let mut decision = ShieldDecision::default();
+
+    if now_ms < fast_move_until_ms {
+        decision.pause_all = true;
+        decision.fast_move = true;
+        decision.reason = Some("Fast reference move cooldown".into());
+        return decision;
+    }
+
+    if params.fast_move_bps > 0.0 {
+        if let Some(moved) = window.fast_move_bps(now_ms, params.fast_move_window_s) {
+            if moved + 1e-12 >= params.fast_move_bps {
+                decision.pause_all = true;
+                decision.fast_move = true;
+                decision.reason = Some(format!(
+                    "Fast reference move {moved:.2} bps in {:.1}s",
+                    params.fast_move_window_s
+                ));
+                return decision;
+            }
+        }
+    }
+
+    if params.vol_pause_bps > 0.0 {
+        if let Some(range) = window.range_bps(now_ms, params.vol_pause_window_s) {
+            if range + 1e-12 >= params.vol_pause_bps {
+                decision.pause_all = true;
+                decision.reason = Some(format!(
+                    "Volatility pause: {range:.1} bps range over {:.0}s",
+                    params.vol_pause_window_s
+                ));
+                return decision;
+            }
+        }
+    }
+
+    if params.trend_guard_bps > 0.0 {
+        if let Some(trend) = window.move_bps(now_ms, params.trend_guard_window_s) {
+            if trend.abs() + 1e-12 >= params.trend_guard_bps {
+                decision.pause_entries = true;
+                decision.reason = Some(format!(
+                    "Trend guard: {trend:.1} bps over {:.0}s",
+                    params.trend_guard_window_s
+                ));
+            }
+        }
+    }
+
+    if params.trend_filter_bps > 0.0 {
+        if let Some(drift) = window.move_bps(now_ms, params.trend_filter_window_s) {
+            if drift + 1e-12 >= params.trend_filter_bps {
+                // Price drifting up: asks are vulnerable, pause adding shorts.
+                decision.pull_ask = true;
+                if decision.reason.is_none() {
+                    decision.reason = Some(format!(
+                        "Trend filter: +{drift:.2} bps over {:.0}s",
+                        params.trend_filter_window_s
+                    ));
+                }
+            } else if drift - 1e-12 <= -params.trend_filter_bps {
+                decision.pull_bid = true;
+                if decision.reason.is_none() {
+                    decision.reason = Some(format!(
+                        "Trend filter: {drift:.2} bps over {:.0}s",
+                        params.trend_filter_window_s
+                    ));
+                }
+            }
+        }
+    }
+
+    decision.cancel_on_move =
+        should_cancel_on_reference_move(quote_ref_price, current_ref_price, params, using_binance);
+    decision
+}
+
+/// True when an open position has moved `stop_bps` against entry.
+pub fn position_stop_triggered(
+    signed_qty: f64,
+    entry_price: f64,
+    mark_price: f64,
+    stop_bps: f64,
+    lot: f64,
+) -> bool {
+    if stop_bps <= 0.0 || !(entry_price > 0.0) || !(mark_price > 0.0) {
+        return false;
+    }
+    if signed_qty.abs() + 1e-12 < lot.max(1e-12) {
+        return false;
+    }
+    let adverse_bps = if signed_qty > 0.0 {
+        (entry_price - mark_price) / entry_price * 10_000.0
+    } else {
+        (mark_price - entry_price) / entry_price * 10_000.0
+    };
+    adverse_bps + 1e-12 >= stop_bps
+}
+
+/// Session cost per $1M volume. Positive means the session paid to generate volume.
+pub fn cost_per_million(session_pnl: f64, session_volume: f64) -> Option<f64> {
+    if !(session_volume > 0.0) {
+        return None;
+    }
+    Some(-session_pnl / session_volume * 1_000_000.0)
+}
+
+/// Apply safety-revert quoting once cost/M exceeds the configured threshold.
+pub fn apply_safety_revert(params: &MmParams, reverted: bool) -> MmParams {
+    let mut effective = params.clone();
+    if reverted {
+        effective.entry_edge_bps = effective
+            .entry_edge_bps
+            .max(params.safety_revert_edge_bps.max(0.0));
+        if params.safety_revert_vol_pause_bps > 0.0 {
+            effective.vol_pause_bps = if effective.vol_pause_bps > 0.0 {
+                effective
+                    .vol_pause_bps
+                    .min(params.safety_revert_vol_pause_bps)
+            } else {
+                params.safety_revert_vol_pause_bps
+            };
+        }
+    }
+    effective
+}
+
+pub fn safety_revert_ready(
+    started_at_ms: i64,
+    now_ms: i64,
+    session_volume: f64,
+    cost_m: Option<f64>,
+    threshold: f64,
+) -> bool {
+    if threshold <= 0.0 || session_volume <= 0.0 {
+        return false;
+    }
+    let warmed = (now_ms - started_at_ms) as f64 / 1000.0 + 1e-12 >= SAFETY_REVERT_WARMUP_S;
+    warmed && cost_m.map(|c| c + 1e-12 >= threshold).unwrap_or(false)
 }
 
 /// Stop when equity has fallen by `max_loss_usd` from the start snapshot.
@@ -516,15 +1090,112 @@ pub fn scaled_max_loss_usd(budget_usd: f64) -> f64 {
     round_usd(budget_usd.max(0.0) * MAX_LOSS_BUDGET_FRACTION).max(0.01)
 }
 
-/// Apply a new budget and overwrite size, inventory, and max loss from the scale rules.
-/// Spread, refresh, and market are left unchanged. Later individual edits can override
-/// the scaled fields without changing the stored budget.
+/// Apply a new budget and overwrite size, inventory, session loss, and daily loss.
+/// Later individual edits can override the scaled fields without changing the stored budget.
 pub fn apply_budget(params: &mut MmParams, budget_usd: f64) {
     let budget = round_usd(budget_usd.max(0.01));
     params.budget_usd = budget;
     params.order_size_usd = scaled_order_size_usd(budget);
     params.max_inventory_usd = scaled_max_inventory_usd(budget);
     params.max_loss_usd = scaled_max_loss_usd(budget);
+    params.daily_loss_usd = scaled_max_loss_usd(budget);
+}
+
+/// Aggressive IOC price for a reduce-only stop exit.
+pub fn stop_exit_price(
+    book: TopOfBook,
+    is_buy: bool,
+    trading_bound: f64,
+    decimals: usize,
+) -> (String, f64) {
+    let bound = if trading_bound > 0.0 {
+        trading_bound
+    } else {
+        0.05
+    };
+    let raw = if is_buy {
+        book.best_ask * (1.0 + 0.003)
+    } else {
+        book.best_bid * (1.0 - 0.003)
+    };
+    let mid = book.mid();
+    let capped = if is_buy {
+        raw.min(mid * (1.0 + bound))
+    } else {
+        raw.max(mid * (1.0 - bound)).max(book.tick_floor(decimals))
+    };
+    if is_buy {
+        ceil_price_to_tick(capped, 10_f64.powi(-(decimals as i32)), decimals)
+    } else {
+        floor_price_to_tick(capped, 10_f64.powi(-(decimals as i32)), decimals)
+    }
+}
+
+impl TopOfBook {
+    fn tick_floor(self, decimals: usize) -> f64 {
+        10_f64.powi(-(decimals as i32)).max(1e-12)
+    }
+}
+
+/// Markdown-safe summary of every Auto / Advanced knob.
+pub fn format_all_settings(params: &MmParams) -> String {
+    format!(
+        "📋 *MM settings*\n\
+         Strategy: *Auto (Best)*\n\
+         Market: *{}*\n\
+         Budget: *${:.2}*\n\
+         Order size: *${:.2}*\n\
+         Max inventory: *${:.2}*\n\
+         Session loss: *${:.2}*\n\
+         Daily loss: *${:.2}*\n\
+         Entry edge: *{:.2} bps* (max {:.2})\n\
+         Exit edge: *{:.2} bps*\n\
+         Extra edge / bp 10s vol: *{:.2}*\n\
+         Inventory skew: *{:.2} bps*\n\
+         Stale quote cancel: *{:.2} bps*\n\
+         Cancel on Binance move: *{:.2} bps*\n\
+         Fast-move pull: *{:.2} bps / {:.1}s*\n\
+         Vol pause: *{:.1} bps / {:.0}s*\n\
+         Trend guard: *{:.1} bps / {:.0}s*\n\
+         Trend filter: *{:.2} bps / {:.0}s*\n\
+         Recenter min move: *{:.2} bps*\n\
+         Refresh: *{:.1}s*\n\
+         Queue rejump cooldown: *{:.1}s*\n\
+         Stop-loss: *{:.1} bps*\n\
+         Turnover cap: *${:.0}*\n\
+         Cost alert / $1M: *{:.2}*\n\
+         Safety revert / $1M: *{:.2}* → edge *{:.2} bps*, vol pause *{:.1}*",
+        params.market_symbol,
+        params.budget_usd,
+        params.order_size_usd,
+        params.max_inventory_usd,
+        params.max_loss_usd,
+        params.daily_loss_usd,
+        params.entry_edge_bps,
+        params.max_entry_edge_bps,
+        params.exit_edge_bps,
+        params.extra_edge_per_bp_10s_vol,
+        params.inventory_skew_bps,
+        params.stale_quote_cancel_bps,
+        params.cancel_on_binance_move_bps,
+        params.fast_move_bps,
+        params.fast_move_window_s,
+        params.vol_pause_bps,
+        params.vol_pause_window_s,
+        params.trend_guard_bps,
+        params.trend_guard_window_s,
+        params.trend_filter_bps,
+        params.trend_filter_window_s,
+        params.recenter_min_move_bps,
+        params.refresh_interval_s,
+        params.queue_rejump_cooldown_s,
+        params.stop_loss_bps,
+        params.turnover_cap_usd,
+        params.cost_alert_per_m,
+        params.safety_revert_per_m,
+        params.safety_revert_edge_bps,
+        params.safety_revert_vol_pause_bps,
+    )
 }
 
 #[cfg(test)]
@@ -550,17 +1221,24 @@ mod tests {
     }
 
     fn params() -> MmParams {
-        MmParams {
-            market_id: "0xbtc".into(),
-            market_symbol: "BTC-USDT".into(),
-            short_name: "btc".into(),
-            budget_usd: 20.0,
-            order_size_usd: 10.0,
-            spread_bps: 2.0,
-            max_inventory_usd: 20.0,
-            max_loss_usd: 3.0,
-            refresh_secs: 5,
+        let mut p = MmParams::auto_defaults();
+        p.market_id = "0xbtc".into();
+        p.market_symbol = "BTC-USDT".into();
+        p.short_name = "btc".into();
+        apply_budget(&mut p, 20.0);
+        p
+    }
+
+    fn clear_shield() -> ShieldDecision {
+        ShieldDecision::default()
+    }
+
+    fn window_with(samples: &[(i64, f64)]) -> PriceWindow {
+        let mut w = PriceWindow::new();
+        for (ts, px) in samples {
+            w.push(*ts, *px);
         }
+        w
     }
 
     #[test]
@@ -594,9 +1272,7 @@ mod tests {
             book.best_bid
         );
 
-        // A bid through the ask is pulled back to one tick below the ask.
         assert!((bid - 100_000.1).abs() < 1e-9);
-        // An ask through the bid is lifted to one tick above the bid.
         assert!((ask - 100_000.1).abs() < 1e-9);
     }
 
@@ -611,14 +1287,22 @@ mod tests {
         assert!(ask > mid);
         assert!(bid < book.best_ask);
         assert!(ask > book.best_bid);
-        // 2 bps from mid is $20 on a $100,000 mid, then tick-quantized.
         assert!((mid - bid - 20.0).abs() < 0.15, "bid {bid} mid {mid}");
         assert!((ask - mid - 20.0).abs() < 0.15, "ask {ask} mid {mid}");
     }
 
     #[test]
     fn flat_inventory_quotes_both_sides() {
-        let plan = build_quote_plan(book(), 0.0, 100_000.1, &params(), btc_rules());
+        let plan = build_quote_plan(
+            book(),
+            0.0,
+            100_000.1,
+            100_000.1,
+            &params(),
+            btc_rules(),
+            &clear_shield(),
+            None,
+        );
         assert_eq!(plan.mode, QuoteMode::TwoSided);
         assert!(plan.bid.is_some());
         assert!(plan.ask.is_some());
@@ -627,19 +1311,57 @@ mod tests {
     }
 
     #[test]
-    fn long_inventory_cancels_bid_and_quotes_reduce_only_ask() {
-        let plan = build_quote_plan(book(), 0.0002, 100_000.1, &params(), btc_rules());
+    fn long_inventory_quotes_reduce_only_ask_and_can_still_bid_under_cap() {
+        let plan = build_quote_plan(
+            book(),
+            0.0001,
+            100_000.1,
+            100_000.1,
+            &params(),
+            btc_rules(),
+            &clear_shield(),
+            None,
+        );
+        let ask = plan.ask.expect("flatten ask");
+        assert!(ask.reduce_only);
+        assert!(ask.qty <= 0.0001 + 1e-12);
+        assert!(ask.price > book().best_bid);
+        // $10 long vs $20 cap still leaves room to add.
+        assert!(plan.bid.is_some());
+        assert!(!plan.bid.as_ref().unwrap().reduce_only);
+    }
+
+    #[test]
+    fn long_at_inventory_cap_cancels_bid_and_quotes_reduce_only_ask() {
+        let plan = build_quote_plan(
+            book(),
+            0.0002,
+            100_000.1,
+            100_000.1,
+            &params(),
+            btc_rules(),
+            &clear_shield(),
+            None,
+        );
         assert_eq!(plan.mode, QuoteMode::FlattenLong);
         assert!(plan.bid.is_none());
         let ask = plan.ask.expect("flatten ask");
         assert!(ask.reduce_only);
         assert!(ask.qty <= 0.0002 + 1e-12);
-        assert!(ask.price > book().best_bid);
     }
 
     #[test]
-    fn short_inventory_cancels_ask_and_quotes_reduce_only_bid() {
-        let plan = build_quote_plan(book(), -0.0002, 100_000.1, &params(), btc_rules());
+    fn short_inventory_quotes_reduce_only_bid() {
+        let plan = build_quote_plan(
+            book(),
+            -0.0002,
+            100_000.1,
+            100_000.1,
+            &params(),
+            btc_rules(),
+            &clear_shield(),
+            None,
+        );
         assert_eq!(plan.mode, QuoteMode::FlattenShort);
         assert!(plan.ask.is_none());
         let bid = plan.bid.expect("flatten bid");
@@ -651,17 +1373,17 @@ mod tests {
     #[test]
     fn max_inventory_cap_blocks_quotes_that_would_grow_the_position() {
         let mut p = params();
-        p.max_inventory_usd = 10.0;
-        p.order_size_usd = 10.0;
-        // Already at the cap while still treated as dust-flat? Use a tiny lot
-        // position below flatten threshold but at the USD cap via mark.
-        // 0.0001 BTC * 100000 = $10, which equals the cap, and 0.0001 is one lot
-        // so flatten triggers first. Use a higher mark with zero qty and cap
-        // below order size instead.
         p.max_inventory_usd = 5.0;
-        let plan = build_quote_plan(book(), 0.0, 100_000.1, &p, btc_rules());
-        assert_eq!(plan.mode, QuoteMode::TwoSided);
-        // Remaining cap $5 cannot fund a $10 min-notional quote.
+        let plan = build_quote_plan(
+            book(),
+            0.0,
+            100_000.1,
+            100_000.1,
+            &p,
+            btc_rules(),
+            &clear_shield(),
+            None,
+        );
         assert!(plan.bid.is_none());
         assert!(plan.ask.is_none());
     }
@@ -718,6 +1440,7 @@ mod tests {
         assert!((p.order_size_usd - 10.0).abs() < 1e-9);
         assert!((p.max_inventory_usd - 20.0).abs() < 1e-9);
         assert!((p.max_loss_usd - 3.0).abs() < 1e-9);
+        assert!((p.daily_loss_usd - 3.0).abs() < 1e-9);
     }
 
     #[test]
@@ -727,12 +1450,14 @@ mod tests {
         assert!((p.order_size_usd - 25.0).abs() < 1e-9);
         assert!((p.max_inventory_usd - 50.0).abs() < 1e-9);
         assert!((p.max_loss_usd - 7.5).abs() < 1e-9);
+        assert!((p.daily_loss_usd - 7.5).abs() < 1e-9);
 
         apply_budget(&mut p, 200.0);
         assert!((p.budget_usd - 200.0).abs() < 1e-9);
         assert!((p.order_size_usd - 100.0).abs() < 1e-9);
         assert!((p.max_inventory_usd - 200.0).abs() < 1e-9);
         assert!((p.max_loss_usd - 30.0).abs() < 1e-9);
+        assert!((p.daily_loss_usd - 30.0).abs() < 1e-9);
     }
 
     #[test]
@@ -756,5 +1481,172 @@ mod tests {
         assert!((p.order_size_usd - 100.0).abs() < 1e-9);
         assert!((p.max_inventory_usd - 200.0).abs() < 1e-9);
         assert!((p.max_loss_usd - 30.0).abs() < 1e-9);
+        assert!((p.daily_loss_usd - 30.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn rolling_window_fast_move_drift_range_and_trend() {
+        let t0 = 1_000_000;
+        // 1.5s fast move: 4+ bps jump inside 1.5s.
+        let fast = window_with(&[
+            (t0, 100_000.0),
+            (t0 + 800, 100_000.0),
+            (t0 + 1_400, 100_050.0), // 5 bps
+        ]);
+        let moved = fast.fast_move_bps(t0 + 1_400, 1.5).unwrap();
+        assert!(moved + 1e-9 >= 4.0, "fast move {moved}");
+
+        // 20s drift of 2+ bps.
+        let drift = window_with(&[(t0, 100_000.0), (t0 + 20_000, 100_030.0)]);
+        let d = drift.move_bps(t0 + 20_000, 20.0).unwrap();
+        assert!((d - 3.0).abs() < 0.05, "drift {d}");
+
+        // 900s range of 100 bps: 100000 to 101000.
+        let range_w = window_with(&[
+            (t0, 100_000.0),
+            (t0 + 100_000, 101_000.0),
+            (t0 + 900_000, 100_500.0),
+        ]);
+        let range = range_w.range_bps(t0 + 900_000, 900.0).unwrap();
+        assert!(range + 1e-9 >= 99.0, "range {range}");
+
+        // 900s directional trend of 20 bps.
+        let trend_w = window_with(&[(t0, 100_000.0), (t0 + 900_000, 100_200.0)]);
+        let trend = trend_w.move_bps(t0 + 900_000, 900.0).unwrap();
+        assert!((trend - 20.0).abs() < 0.05, "trend {trend}");
+    }
+
+    #[test]
+    fn cancel_on_binance_move_and_fast_move_pull() {
+        let p = params();
+        assert!(should_cancel_on_reference_move(
+            100_000.0, 100_010.0, &p, true
+        )); // 1.0 bp
+        assert!(!should_cancel_on_reference_move(
+            100_000.0, 100_004.0, &p, true
+        )); // 0.4 bp, below stale 0.5
+
+        let t0 = 5_000_000;
+        let window = window_with(&[(t0, 100_000.0), (t0 + 1_000, 100_050.0)]);
+        let decision = evaluate_shield(&window, t0 + 1_000, &p, 100_000.0, 100_050.0, true, 0);
+        assert!(decision.fast_move);
+        assert!(decision.pause_all);
+    }
+
+    #[test]
+    fn vol_and_trend_pause_then_resume() {
+        let p = params();
+        let t0 = 9_000_000;
+        let hot = window_with(&[
+            (t0, 100_000.0),
+            (t0 + 10_000, 101_100.0),
+            (t0 + 20_000, 100_000.0),
+        ]);
+        let paused = evaluate_shield(&hot, t0 + 20_000, &p, 0.0, 100_000.0, true, 0);
+        assert!(paused.pause_all, "{paused:?}");
+
+        let calm = window_with(&[
+            (t0, 100_000.0),
+            (t0 + 10_000, 100_020.0),
+            (t0 + 20_000, 100_010.0),
+        ]);
+        let resumed = evaluate_shield(&calm, t0 + 20_000, &p, 0.0, 100_010.0, true, 0);
+        assert!(!resumed.pause_all);
+
+        let trending = window_with(&[(t0, 100_000.0), (t0 + 900_000, 100_250.0)]);
+        let trend = evaluate_shield(&trending, t0 + 900_000, &p, 0.0, 100_250.0, true, 0);
+        assert!(trend.pause_entries);
+        assert!(!trend.pause_all);
+
+        let faded = window_with(&[(t0, 100_000.0), (t0 + 900_000, 100_050.0)]);
+        let clear = evaluate_shield(&faded, t0 + 900_000, &p, 0.0, 100_050.0, true, 0);
+        assert!(!clear.pause_entries);
+    }
+
+    #[test]
+    fn entry_exit_edge_and_inventory_skew_math() {
+        let p = params();
+        let (bid_flat, ask_flat) = prices_from_edges(100_000.0, 0.5, 0.5);
+        assert!((100_000.0 - bid_flat - 5.0).abs() < 1e-6);
+        assert!((ask_flat - 100_000.0 - 5.0).abs() < 1e-6);
+
+        let (bid_e, ask_e, _, _) = skewed_edges(0.0, 0.0, &p, 0.0);
+        assert!((bid_e - 0.5).abs() < 1e-9);
+        assert!((ask_e - 0.5).abs() < 1e-9);
+
+        // Half inventory: 1.5 bps of the 3.0 bps max skew.
+        let (bid_long, ask_long, _, _) = skewed_edges(0.0001, 10.0, &p, 0.0);
+        assert!((bid_long - 2.0).abs() < 1e-9, "adding bid edge {bid_long}");
+        assert!((ask_long - (-2.5)).abs() < 1e-9, "exit ask edge {ask_long}");
+
+        let (bid_short, ask_short, _, _) = skewed_edges(-0.0001, 10.0, &p, 0.0);
+        assert!((ask_short - 2.0).abs() < 1e-9);
+        assert!((bid_short - (-2.5)).abs() < 1e-9);
+    }
+
+    #[test]
+    fn per_position_stop_loss_triggers_at_15_bps() {
+        assert!(!position_stop_triggered(
+            0.0001, 100_000.0, 99_860.0, 15.0, 0.0001
+        )); // 14 bps
+        assert!(position_stop_triggered(
+            0.0001, 100_000.0, 99_850.0, 15.0, 0.0001
+        )); // 15 bps
+        assert!(position_stop_triggered(
+            -0.0001, 100_000.0, 100_150.0, 15.0, 0.0001
+        ));
+        assert!(!position_stop_triggered(
+            0.0, 100_000.0, 99_000.0, 15.0, 0.0001
+        ));
+    }
+
+    #[test]
+    fn queue_rejump_cooldown_blocks_fresh_churn() {
+        assert!(queue_rejump_blocked(1_000, 3_000, 5.0, true));
+        assert!(!queue_rejump_blocked(1_000, 7_000, 5.0, true));
+        assert!(!queue_rejump_blocked(1_000, 3_000, 5.0, false));
+        assert!(!queue_rejump_blocked(0, 3_000, 5.0, true));
+    }
+
+    #[test]
+    fn cost_per_million_uses_session_pnl_over_volume() {
+        assert!(cost_per_million(-1.0, 0.0).is_none());
+        let cost = cost_per_million(-2.0, 1_000_000.0).unwrap();
+        assert!((cost - 2.0).abs() < 1e-9);
+        let rebate = cost_per_million(5.0, 500_000.0).unwrap();
+        assert!((rebate - (-10.0)).abs() < 1e-9);
+    }
+
+    #[test]
+    fn trend_guard_still_allows_reduce_only_flatten() {
+        let mut shield = clear_shield();
+        shield.pause_entries = true;
+        shield.reason = Some("Trend guard".into());
+        let plan = build_quote_plan(
+            book(),
+            0.0001,
+            100_000.1,
+            100_000.1,
+            &params(),
+            btc_rules(),
+            &shield,
+            None,
+        );
+        assert!(plan.bid.is_none());
+        let ask = plan.ask.expect("reduce-only flatten");
+        assert!(ask.reduce_only);
+    }
+
+    #[test]
+    fn reset_to_auto_defaults_keeps_market_and_budget() {
+        let mut p = params();
+        apply_budget(&mut p, 200.0);
+        p.entry_edge_bps = 4.0;
+        p.market_symbol = "ETH-USDT".into();
+        p.reset_to_auto_defaults();
+        assert_eq!(p.market_symbol, "ETH-USDT");
+        assert!((p.budget_usd - 200.0).abs() < 1e-9);
+        assert!((p.entry_edge_bps - DEFAULT_ENTRY_EDGE_BPS).abs() < 1e-9);
+        assert!((p.order_size_usd - 100.0).abs() < 1e-9);
     }
 }

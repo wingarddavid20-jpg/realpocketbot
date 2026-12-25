@@ -5429,6 +5429,71 @@ impl TradingClient {
             .await
     }
 
+    /// Aggressive reduce-only IOC used when the MM per-position stop-loss fires.
+    ///
+    /// `is_buy` is true when covering a short. The order is marketable, not
+    /// post-only, so the position can exit even if the book has moved.
+    pub async fn place_mm_stop_exit(
+        &self,
+        account_id: &str,
+        decrypted_key: Option<&str>,
+        market: &str,
+        is_buy: bool,
+        quantity: &str,
+        price: &str,
+    ) -> BotResult<OrderResult> {
+        let (clean_qty, _, _) = sanitize_order_quantity_for_market(market, quantity);
+        let (clean_price, _, _) = sanitize_order_price_for_market(market, price);
+        let coid = Uuid::new_v4().to_string();
+        let mut builder = SubmitOrderRequest::builder()
+            .market(market)
+            .account(account_id)
+            .limit_order(&clean_price)
+            .quantity(&clean_qty)
+            .immediate_or_cancel()
+            .reduce_only(true)
+            .client_order_id(&coid);
+        builder = if is_buy {
+            builder.buy()
+        } else {
+            builder.sell()
+        };
+        let order = builder
+            .build()
+            .map_err(|e| BotError::Trading(format!("Build MM stop exit: {e}")))?;
+
+        info!(
+            market = %market,
+            side = if is_buy { "Buy" } else { "Sell" },
+            limit_price = %clean_price,
+            quantity = %clean_qty,
+            reduce_only = true,
+            tif = "IOC",
+            account_id = %account_id,
+            client_order_id = %coid,
+            "Placing MM reduce-only stop exit"
+        );
+
+        let req_id = Uuid::new_v4().to_string();
+        let report = if let Some(key) = decrypted_key {
+            let client = self.create_user_signing_client(key)?;
+            client
+                .submit_order(order, Some(req_id))
+                .await
+                .map_err(|e| BotError::Trading(format!("submit_order: {e}")))?
+        } else {
+            let client = self.client.lock().await;
+            client
+                .submit_order(order, Some(req_id))
+                .await
+                .map_err(|e| BotError::Trading(format!("submit_order: {e}")))?
+        };
+
+        let side = if is_buy { "Buy" } else { "Sell" };
+        self.parse_order_result(report, side, &clean_qty, &clean_price, market, &coid)
+            .await
+    }
+
     /// Cancel every resting order on `market` for the MM account.
     pub async fn cancel_mm_market_orders(
         &self,
