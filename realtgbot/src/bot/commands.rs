@@ -59,6 +59,6 @@ pub enum Command {
     #[command(description = "Show or switch Mainnet / Testnet — /network [mainnet|testnet]")]
     Network(String),
 
-    #[command(description = "Admin market maker panel")]
-    Mm,
+    #[command(description = "Admin market maker panel — /mm or /mm budget <usd>")]
+    Mm(String),
 }

@@ -9,6 +9,8 @@ use crate::config::Network;
 /// Consecutive exchange/indexer failures that trip the circuit breaker.
 pub const ERROR_CIRCUIT_LIMIT: u32 = 5;
 
+/// Default session budget. Mainnet markets currently enforce a $10 minimum.
+pub const DEFAULT_BUDGET_USD: f64 = 20.0;
 /// Default order notional. Mainnet markets currently enforce a $10 minimum.
 pub const DEFAULT_ORDER_SIZE_USD: f64 = 10.0;
 pub const DEFAULT_SPREAD_BPS: f64 = 2.0;
@@ -16,6 +18,10 @@ pub const DEFAULT_MAX_INVENTORY_USD: f64 = 20.0;
 pub const DEFAULT_MAX_LOSS_USD: f64 = 3.0;
 pub const DEFAULT_REFRESH_SECS: u64 = 5;
 pub const DEFAULT_MARKET: &str = "btc";
+/// Mainnet-style floor used when scaling order size from budget.
+pub const MIN_SCALED_ORDER_USD: f64 = 10.0;
+pub const ORDER_SIZE_BUDGET_FRACTION: f64 = 0.50;
+pub const MAX_LOSS_BUDGET_FRACTION: f64 = 0.15;
 
 /// True when `ADMIN_USER_ID` is configured, which is required to expose MM.
 pub fn mm_feature_enabled(admin_user_id: Option<u64>) -> bool {
@@ -33,6 +39,8 @@ pub struct MmParams {
     pub market_id: String,
     pub market_symbol: String,
     pub short_name: String,
+    /// Top-level USD budget the admin wants the bot to use for this session.
+    pub budget_usd: f64,
     pub order_size_usd: f64,
     pub spread_bps: f64,
     pub max_inventory_usd: f64,
@@ -46,6 +54,7 @@ impl Default for MmParams {
             market_id: String::new(),
             market_symbol: "BTC-USDT".into(),
             short_name: DEFAULT_MARKET.into(),
+            budget_usd: DEFAULT_BUDGET_USD,
             order_size_usd: DEFAULT_ORDER_SIZE_USD,
             spread_bps: DEFAULT_SPREAD_BPS,
             max_inventory_usd: DEFAULT_MAX_INVENTORY_USD,
@@ -483,6 +492,41 @@ pub fn network_lock_label(network: Network) -> String {
     format!("{} · MM locked to this network", network.badge())
 }
 
+fn round_usd(value: f64) -> f64 {
+    (value * 100.0).round() / 100.0
+}
+
+/// Order size scaled from budget: 50% of budget, floored at $10 when budget is at least $10.
+pub fn scaled_order_size_usd(budget_usd: f64) -> f64 {
+    let half = round_usd(budget_usd.max(0.0) * ORDER_SIZE_BUDGET_FRACTION);
+    if budget_usd + 1e-9 >= MIN_SCALED_ORDER_USD {
+        half.max(MIN_SCALED_ORDER_USD)
+    } else {
+        half.max(0.01).min(budget_usd.max(0.01))
+    }
+}
+
+/// Max inventory scaled from budget: 100% of budget.
+pub fn scaled_max_inventory_usd(budget_usd: f64) -> f64 {
+    round_usd(budget_usd.max(0.0))
+}
+
+/// Max loss scaled from budget: 15% of budget.
+pub fn scaled_max_loss_usd(budget_usd: f64) -> f64 {
+    round_usd(budget_usd.max(0.0) * MAX_LOSS_BUDGET_FRACTION).max(0.01)
+}
+
+/// Apply a new budget and overwrite size, inventory, and max loss from the scale rules.
+/// Spread, refresh, and market are left unchanged. Later individual edits can override
+/// the scaled fields without changing the stored budget.
+pub fn apply_budget(params: &mut MmParams, budget_usd: f64) {
+    let budget = round_usd(budget_usd.max(0.01));
+    params.budget_usd = budget;
+    params.order_size_usd = scaled_order_size_usd(budget);
+    params.max_inventory_usd = scaled_max_inventory_usd(budget);
+    params.max_loss_usd = scaled_max_loss_usd(budget);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -510,6 +554,7 @@ mod tests {
             market_id: "0xbtc".into(),
             market_symbol: "BTC-USDT".into(),
             short_name: "btc".into(),
+            budget_usd: 20.0,
             order_size_usd: 10.0,
             spread_bps: 2.0,
             max_inventory_usd: 20.0,
@@ -663,5 +708,53 @@ mod tests {
         assert!(should_replace_quote(
             100.0, 0.001, 100.0, 0.0012, 0.1, 0.0001
         ));
+    }
+
+    #[test]
+    fn budget_20_scales_to_half_size_full_inventory_and_15pct_loss() {
+        let mut p = MmParams::default();
+        apply_budget(&mut p, 20.0);
+        assert!((p.budget_usd - 20.0).abs() < 1e-9);
+        assert!((p.order_size_usd - 10.0).abs() < 1e-9);
+        assert!((p.max_inventory_usd - 20.0).abs() < 1e-9);
+        assert!((p.max_loss_usd - 3.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn budget_50_and_200_scale_with_the_same_formula() {
+        let mut p = MmParams::default();
+        apply_budget(&mut p, 50.0);
+        assert!((p.order_size_usd - 25.0).abs() < 1e-9);
+        assert!((p.max_inventory_usd - 50.0).abs() < 1e-9);
+        assert!((p.max_loss_usd - 7.5).abs() < 1e-9);
+
+        apply_budget(&mut p, 200.0);
+        assert!((p.budget_usd - 200.0).abs() < 1e-9);
+        assert!((p.order_size_usd - 100.0).abs() < 1e-9);
+        assert!((p.max_inventory_usd - 200.0).abs() < 1e-9);
+        assert!((p.max_loss_usd - 30.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn budget_at_least_ten_clamps_order_size_to_ten() {
+        assert!((scaled_order_size_usd(10.0) - 10.0).abs() < 1e-9);
+        assert!((scaled_order_size_usd(15.0) - 10.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn individual_overrides_keep_budget_until_budget_is_set_again() {
+        let mut p = MmParams::default();
+        apply_budget(&mut p, 20.0);
+        p.order_size_usd = 15.0;
+        p.max_inventory_usd = 18.0;
+        p.max_loss_usd = 20.0; // 100% of budget
+        assert!((p.budget_usd - 20.0).abs() < 1e-9);
+        assert!((p.order_size_usd - 15.0).abs() < 1e-9);
+        assert!((p.max_loss_usd - 20.0).abs() < 1e-9);
+
+        apply_budget(&mut p, 200.0);
+        assert!((p.order_size_usd - 100.0).abs() < 1e-9);
+        assert!((p.max_inventory_usd - 200.0).abs() < 1e-9);
+        assert!((p.max_loss_usd - 30.0).abs() < 1e-9);
     }
 }

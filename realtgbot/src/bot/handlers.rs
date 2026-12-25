@@ -541,7 +541,9 @@ pub async fn handle_command(
         Command::Network(args) => {
             Box::pin(cmd_network(&bot, chat_id, user_id, &state, &args)).await
         }
-        Command::Mm => Box::pin(super::mm::cmd_mm(&bot, chat_id, user_id, &state)).await,
+        Command::Mm(args) => {
+            Box::pin(super::mm::cmd_mm(&bot, chat_id, user_id, &state, &args)).await
+        }
     };
 
     if let Err(ref e) = result {
@@ -3500,7 +3502,7 @@ async fn cmd_help(
         conn_status
     );
     let msg = if crate::mm::is_mm_admin(state.config.admin_user_id, user_id) {
-        format!("{msg}\n         • `/mm` — Admin Market Maker panel")
+        format!("{msg}\n         • `/mm` — Admin Market Maker panel\n         • `/mm budget 20` — Set MM budget and auto-scale size, inventory, and max loss")
     } else {
         msg
     };

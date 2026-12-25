@@ -20,15 +20,16 @@ use super::{
 use crate::{
     config::Network,
     mm::{
-        self, build_quote_plan, circuit_breaker_tripped, drawdown_triggered, is_mm_admin,
-        min_notional_warning, should_replace_quote, signed_position_qty, MmParams, QuoteMode,
-        QuoteOrder, QuotePlan, DEFAULT_MARKET,
+        self, apply_budget, build_quote_plan, circuit_breaker_tripped, drawdown_triggered,
+        is_mm_admin, min_notional_warning, should_replace_quote, signed_position_qty, MmParams,
+        QuoteMode, QuoteOrder, QuotePlan, DEFAULT_MARKET,
     },
     trading::{MarketInfo, OpenLimitOrder, TradingClient},
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MmInputField {
+    Budget,
     OrderSize,
     SpreadBps,
     MaxInventory,
@@ -160,6 +161,7 @@ async fn require_admin(bot: &Bot, chat_id: ChatId, user_id: u64, state: &BotStat
 
 fn panel_keyboard(running: bool) -> InlineKeyboardMarkup {
     let mut rows = vec![
+        vec![InlineKeyboardButton::callback("💰 Set Budget", "mm:bud")],
         vec![
             InlineKeyboardButton::callback("🪙 Market", "mm:mkt"),
             InlineKeyboardButton::callback("💵 Size", "mm:sz"),
@@ -228,6 +230,7 @@ fn format_panel(
          • State: *{state}*\n\
          • Network: *{}*\n\
          • Market: *{}*\n\
+         • Budget: *${:.2}*\n\
          • Size: *${:.2}* · Spread: *{:.0} bps*\n\
          • Max inventory: *${:.2}* · Max loss: *${:.2}*\n\
          • Interval: *{}s*\n\n\
@@ -241,6 +244,7 @@ fn format_panel(
         run_network.badge(),
         mm::network_lock_label(run_network),
         params.market_symbol,
+        params.budget_usd,
         params.order_size_usd,
         params.spread_bps,
         params.max_inventory_usd,
@@ -329,13 +333,79 @@ pub async fn show_panel(
     .await
 }
 
+fn parse_budget_command(args: &str) -> Option<Result<f64, String>> {
+    let trimmed = args.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let rest = if lower == "budget" {
+        ""
+    } else if let Some(value) = lower.strip_prefix("budget ") {
+        value.trim()
+    } else {
+        return Some(Err("Usage: `/mm` or `/mm budget 20`".into()));
+    };
+    if rest.is_empty() {
+        return Some(Err("prompt-custom".into()));
+    }
+    match parse_positive(rest) {
+        Some(v) => Some(Ok(v)),
+        None => Some(Err("Budget must be a positive USD amount.".into())),
+    }
+}
+
+async fn set_budget_and_show(
+    bot: &Bot,
+    chat_id: ChatId,
+    message_id: Option<MessageId>,
+    user_id: u64,
+    state: &BotState,
+    budget: f64,
+) -> ResponseResult<()> {
+    if state.mm.is_running().await {
+        bot.send_message(chat_id, "Stop MM before changing budget.")
+            .await?;
+        return show_panel(bot, chat_id, message_id, user_id, state).await;
+    }
+    {
+        let mut guard = state.mm.inner.write().await;
+        apply_budget(&mut guard.params, budget);
+    }
+    show_panel(bot, chat_id, message_id, user_id, state).await
+}
+
 pub async fn cmd_mm(
     bot: &Bot,
     chat_id: ChatId,
     user_id: u64,
     state: &BotState,
+    args: &str,
 ) -> ResponseResult<()> {
-    show_panel(bot, chat_id, None, user_id, state).await
+    if !require_admin(bot, chat_id, user_id, state).await {
+        return Ok(());
+    }
+    match parse_budget_command(args) {
+        None => show_panel(bot, chat_id, None, user_id, state).await,
+        Some(Ok(budget)) => set_budget_and_show(bot, chat_id, None, user_id, state, budget).await,
+        Some(Err(msg)) if msg == "prompt-custom" => {
+            if state.mm.is_running().await {
+                bot.send_message(chat_id, "Stop MM before changing budget.")
+                    .await?;
+            } else {
+                state.mm.set_input(chat_id, MmInputField::Budget).await;
+                bot.send_message(chat_id, "Send the MM budget in USD, e.g. 20 or 200.")
+                    .await?;
+            }
+            show_panel(bot, chat_id, None, user_id, state).await
+        }
+        Some(Err(msg)) => {
+            bot.send_message(chat_id, msg)
+                .parse_mode(ParseMode::Markdown)
+                .await?;
+            show_panel(bot, chat_id, None, user_id, state).await
+        }
+    }
 }
 
 async fn show_market_picker(
@@ -424,6 +494,7 @@ pub async fn handle_custom_input(
     {
         let mut guard = state.mm.inner.write().await;
         match field {
+            MmInputField::Budget => apply_budget(&mut guard.params, value),
             MmInputField::OrderSize => guard.params.order_size_usd = value,
             MmInputField::SpreadBps => guard.params.spread_bps = value,
             MmInputField::MaxInventory => guard.params.max_inventory_usd = value,
@@ -640,6 +711,21 @@ pub async fn handle_callback(
         "mm:stop" => {
             stop_mm(bot, chat_id, user_id, &state, "Stopped by admin.").await;
         }
+        "mm:bud" => {
+            if state.mm.is_running().await {
+                bot.send_message(chat_id, "Stop MM before changing budget.")
+                    .await?;
+            } else {
+                edit_or_send(
+                    bot,
+                    chat_id,
+                    message_id,
+                    "💰 *Budget USD*\nSets how much the bot should use. Size becomes ~50% of budget (at least *$10* when budget is *$10+*), max inventory becomes the full budget, and max loss becomes *15%* of budget. You can still override Size, Inventory, and Max Loss afterwards.",
+                    preset_keyboard("mm:bud", &["20", "50", "100", "200", "500"], "mm:budc"),
+                )
+                .await?;
+            }
+        }
         "mm:mkt" => {
             if state.mm.is_running().await {
                 bot.send_message(chat_id, "Stop MM before changing market.")
@@ -683,7 +769,7 @@ pub async fn handle_callback(
                 bot,
                 chat_id,
                 message_id,
-                "🛑 *Max loss / stop-loss USD*",
+                "🛑 *Max loss / stop-loss USD*\nYou can override this up to *100%* of Budget if you want to risk the full amount.",
                 preset_keyboard("mm:loss", &["2", "3", "5"], "mm:lossc"),
             )
             .await?;
@@ -698,8 +784,9 @@ pub async fn handle_callback(
             )
             .await?;
         }
-        "mm:szc" | "mm:spc" | "mm:invc" | "mm:lossc" | "mm:intc" => {
+        "mm:budc" | "mm:szc" | "mm:spc" | "mm:invc" | "mm:lossc" | "mm:intc" => {
             let field = match data {
+                "mm:budc" => MmInputField::Budget,
                 "mm:szc" => MmInputField::OrderSize,
                 "mm:spc" => MmInputField::SpreadBps,
                 "mm:invc" => MmInputField::MaxInventory,
@@ -713,6 +800,7 @@ pub async fn handle_callback(
         other => {
             if state.mm.is_running().await
                 && (other.starts_with("mm:m:")
+                    || other.starts_with("mm:bud:")
                     || other.starts_with("mm:sz:")
                     || other.starts_with("mm:sp:")
                     || other.starts_with("mm:inv:")
@@ -726,6 +814,10 @@ pub async fn handle_callback(
             if let Some(sym) = other.strip_prefix("mm:m:") {
                 apply_market(&state, user_id, sym).await;
                 show_panel(bot, chat_id, message_id, user_id, &state).await?;
+            } else if let Some(v) = other.strip_prefix("mm:bud:") {
+                if let Some(n) = parse_positive(v) {
+                    set_budget_and_show(bot, chat_id, message_id, user_id, &state, n).await?;
+                }
             } else if let Some(v) = other.strip_prefix("mm:sz:") {
                 if let Some(n) = parse_positive(v) {
                     state.mm.inner.write().await.params.order_size_usd = n;
