@@ -243,7 +243,8 @@ fn lookup_cached_value<T: Copy>(
     pick: impl Fn(&NetworkMarketCache) -> &HashMap<String, T>,
 ) -> Option<T> {
     let key = identifier.trim().to_lowercase();
-    if let Some(value) = lookup_across_networks(identifier, |cache, k| pick(cache).get(k).copied()) {
+    if let Some(value) = lookup_across_networks(identifier, |cache, k| pick(cache).get(k).copied())
+    {
         return Some(value);
     }
     if key.starts_with("0x") {
@@ -276,7 +277,10 @@ pub fn get_cached_market_decimals_on(network: Network, identifier: &str) -> usiz
 fn get_cached_market_decimals_on_opt(network: Option<Network>, identifier: &str) -> usize {
     if let Some(network) = network {
         if let Some(dec) = with_network_cache(network, |cache| {
-            cache.decimals.get(&identifier.trim().to_lowercase()).copied()
+            cache
+                .decimals
+                .get(&identifier.trim().to_lowercase())
+                .copied()
         })
         .flatten()
         {
@@ -317,7 +321,10 @@ pub fn get_cached_market_lot_size_on(network: Network, identifier: &str) -> f64 
 fn get_cached_market_lot_size_on_opt(network: Option<Network>, identifier: &str) -> f64 {
     if let Some(network) = network {
         if let Some(lot) = with_network_cache(network, |cache| {
-            cache.lot_sizes.get(&identifier.trim().to_lowercase()).copied()
+            cache
+                .lot_sizes
+                .get(&identifier.trim().to_lowercase())
+                .copied()
         })
         .flatten()
         {
@@ -961,6 +968,8 @@ struct ParsedMarketRules {
     imr: f64,
     taker_fee: f64,
     trading_bound: f64,
+    tick_size: f64,
+    min_order_value: f64,
 }
 
 /// Information on a live market loaded dynamically from Real.xyz indexer.
@@ -998,6 +1007,12 @@ pub struct MarketInfo {
     /// Max distance from the mark the engine will accept (`order_rules.trading_bound`).
     #[serde(default = "default_market_trading_bound")]
     pub trading_bound: f64,
+    /// Price increment (`order_rules.tick_size`). Falls back to `10^-price_decimals`.
+    #[serde(default)]
+    pub tick_size: f64,
+    /// Minimum order notional in quote units (`order_rules.min_order_value`).
+    #[serde(default)]
+    pub min_order_value: f64,
 }
 
 fn default_market_qty_decimals() -> usize {
@@ -1028,6 +1043,31 @@ fn default_market_trading_bound() -> f64 {
     DEFAULT_TRADING_BOUND
 }
 
+pub fn tick_size_from_price_decimals(price_decimals: usize) -> f64 {
+    10_f64.powi(-(price_decimals as i32)).max(1e-12)
+}
+
+impl MarketInfo {
+    pub fn effective_tick_size(&self) -> f64 {
+        if self.tick_size > 0.0 {
+            self.tick_size
+        } else {
+            tick_size_from_price_decimals(self.price_decimals)
+        }
+    }
+
+    pub fn mm_rules(&self) -> crate::mm::MmMarketRules {
+        crate::mm::MmMarketRules {
+            tick_size: self.effective_tick_size(),
+            lot_size: self.lot_size,
+            price_decimals: self.price_decimals,
+            size_decimals: self.qty_decimals,
+            min_order_size: self.lot_size,
+            min_order_value: self.min_order_value,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct MarketsCache {
     pub markets: Vec<MarketInfo>,
@@ -1040,13 +1080,7 @@ pub fn fallback_markets() -> Vec<MarketInfo> {
 
 pub fn fallback_markets_for(network: Network) -> Vec<MarketInfo> {
     let (btc, eth, sol, hype, xaut) = match network {
-        Network::Mainnet => (
-            BTC_MARKET,
-            ETH_MARKET,
-            SOL_MARKET,
-            HYPE_MARKET,
-            XAUT_MARKET,
-        ),
+        Network::Mainnet => (BTC_MARKET, ETH_MARKET, SOL_MARKET, HYPE_MARKET, XAUT_MARKET),
         Network::Testnet => (
             "0x51e45da81aaffae5db3640e45afbf1b2974a35276be17f33785696c59ba02f98",
             "0x8a361002605ed1ec71aca5b6821971fd40833230c0e5732ab9ea4dc8a094f980",
@@ -1079,6 +1113,8 @@ pub fn fallback_markets_for(network: Network) -> Vec<MarketInfo> {
             imr: 0.025,
             taker_fee: DEFAULT_TAKER_FEE,
             trading_bound: DEFAULT_TRADING_BOUND,
+            tick_size: 0.1,
+            min_order_value: 0.0,
         },
         MarketInfo {
             market_id: eth.to_string(),
@@ -1103,6 +1139,8 @@ pub fn fallback_markets_for(network: Network) -> Vec<MarketInfo> {
             imr: 0.04,
             taker_fee: DEFAULT_TAKER_FEE,
             trading_bound: DEFAULT_TRADING_BOUND,
+            tick_size: 0.01,
+            min_order_value: 0.0,
         },
         MarketInfo {
             market_id: sol.to_string(),
@@ -1127,6 +1165,8 @@ pub fn fallback_markets_for(network: Network) -> Vec<MarketInfo> {
             imr: 0.05,
             taker_fee: DEFAULT_TAKER_FEE,
             trading_bound: DEFAULT_TRADING_BOUND,
+            tick_size: 0.001,
+            min_order_value: 0.0,
         },
         MarketInfo {
             market_id: hype.to_string(),
@@ -1151,6 +1191,8 @@ pub fn fallback_markets_for(network: Network) -> Vec<MarketInfo> {
             imr: 0.05,
             taker_fee: DEFAULT_TAKER_FEE,
             trading_bound: DEFAULT_TRADING_BOUND,
+            tick_size: 0.001,
+            min_order_value: 0.0,
         },
         MarketInfo {
             market_id: xaut.to_string(),
@@ -1175,6 +1217,8 @@ pub fn fallback_markets_for(network: Network) -> Vec<MarketInfo> {
             imr: 0.05,
             taker_fee: DEFAULT_TAKER_FEE,
             trading_bound: DEFAULT_TRADING_BOUND,
+            tick_size: 0.01,
+            min_order_value: 0.0,
         },
     ]
 }
@@ -1706,7 +1750,13 @@ pub struct TradingClient {
 impl TradingClient {
     /// Build a new `TradingClient` from the loaded config.
     pub async fn new(cfg: &Config) -> BotResult<Self> {
-        Self::for_network(cfg, cfg.network, cfg.account_id.clone(), cfg.private_key.clone()).await
+        Self::for_network(
+            cfg,
+            cfg.network,
+            cfg.account_id.clone(),
+            cfg.private_key.clone(),
+        )
+        .await
     }
 
     /// Build a trading client bound to one Real.xyz network, admin fallback account, and signing key.
@@ -1911,6 +1961,16 @@ impl TradingClient {
                             .and_then(json_f64)
                             .filter(|v| *v > 0.0 && *v < 1.0)
                             .unwrap_or(DEFAULT_TRADING_BOUND);
+                        let tick_size = rules
+                            .and_then(|r| r.get("tick_size"))
+                            .and_then(json_f64)
+                            .filter(|v| *v > 0.0)
+                            .unwrap_or_else(|| tick_size_from_price_decimals(price_dec));
+                        let min_order_value = rules
+                            .and_then(|r| r.get("min_order_value"))
+                            .and_then(json_f64)
+                            .filter(|v| *v >= 0.0)
+                            .unwrap_or(0.0);
 
                         if let (Some(d), Some(l)) = (dec, lot) {
                             let parsed = ParsedMarketRules {
@@ -1921,6 +1981,8 @@ impl TradingClient {
                                 imr,
                                 taker_fee,
                                 trading_bound,
+                                tick_size,
+                                min_order_value,
                             };
                             if !id.is_empty() {
                                 rules_map.insert(id, parsed);
@@ -2072,6 +2134,11 @@ impl TradingClient {
             let trading_bound = rules
                 .map(|r| r.trading_bound)
                 .unwrap_or(DEFAULT_TRADING_BOUND);
+            let tick_size = rules
+                .map(|r| r.tick_size)
+                .filter(|v| *v > 0.0)
+                .unwrap_or_else(|| tick_size_from_price_decimals(price_decimals));
+            let min_order_value = rules.map(|r| r.min_order_value).unwrap_or(0.0);
 
             markets.push(MarketInfo {
                 market_id,
@@ -2096,6 +2163,8 @@ impl TradingClient {
                 imr,
                 taker_fee,
                 trading_bound,
+                tick_size,
+                min_order_value,
             });
         }
 
@@ -3453,6 +3522,38 @@ impl TradingClient {
                 }
             })
             .collect()
+    }
+
+    /// Best bid and best ask from `/depth`. `None` when either side is missing.
+    pub async fn fetch_top_of_book(&self, market: &str) -> Option<crate::mm::TopOfBook> {
+        let bids = self.fetch_depth_levels(market, false).await;
+        let asks = self.fetch_depth_levels(market, true).await;
+        let best_bid = bids
+            .iter()
+            .map(|lvl| lvl.price)
+            .filter(|p| *p > 0.0)
+            .fold(0.0_f64, f64::max);
+        let best_ask = asks
+            .iter()
+            .map(|lvl| lvl.price)
+            .filter(|p| *p > 0.0)
+            .fold(f64::MAX, f64::min);
+        let book = crate::mm::TopOfBook { best_bid, best_ask };
+        if book.is_valid() {
+            Some(book)
+        } else {
+            None
+        }
+    }
+
+    /// Look up cached market metadata for MM quoting rules.
+    pub fn market_info(&self, market: &str) -> Option<MarketInfo> {
+        self.get_cached_markets().into_iter().find(|m| {
+            m.market_id.eq_ignore_ascii_case(market)
+                || m.base_asset.eq_ignore_ascii_case(market)
+                || m.short_name.eq_ignore_ascii_case(market)
+                || m.symbol.eq_ignore_ascii_case(market)
+        })
     }
 
     /// Size a marketable order against `budget_usd` at `leverage` (capped at `1/imr`).
@@ -5258,6 +5359,129 @@ impl TradingClient {
         drop(client);
 
         Ok(self.parse_cancel_result(report))
+    }
+
+    /// Place a post-only GTC limit used by the admin market maker.
+    ///
+    /// Native `post_only` is set on the SDK builder. Optional `reduce_only`
+    /// is used when flattening inventory. `decrypted_key` is `None` for the
+    /// process-level admin fallback account on this client's network.
+    pub async fn place_mm_limit_order(
+        &self,
+        account_id: &str,
+        decrypted_key: Option<&str>,
+        market: &str,
+        is_buy: bool,
+        quantity: &str,
+        price: &str,
+        reduce_only: bool,
+    ) -> BotResult<OrderResult> {
+        let (clean_qty, _, _) = sanitize_order_quantity_for_market(market, quantity);
+        let (clean_price, _, _) = sanitize_order_price_for_market(market, price);
+        let coid = Uuid::new_v4().to_string();
+        let mut builder = SubmitOrderRequest::builder()
+            .market(market)
+            .account(account_id)
+            .limit_order(&clean_price)
+            .quantity(&clean_qty)
+            .post_only(true)
+            .good_till_cancel()
+            .reduce_only(reduce_only)
+            .client_order_id(&coid);
+        builder = if is_buy {
+            builder.buy()
+        } else {
+            builder.sell()
+        };
+        let order = builder
+            .build()
+            .map_err(|e| BotError::Trading(format!("Build MM order: {e}")))?;
+
+        info!(
+            market = %market,
+            side = if is_buy { "Buy" } else { "Sell" },
+            limit_price = %clean_price,
+            quantity = %clean_qty,
+            reduce_only,
+            post_only = true,
+            account_id = %account_id,
+            client_order_id = %coid,
+            "Placing MM post-only limit order"
+        );
+
+        let req_id = Uuid::new_v4().to_string();
+        let report = if let Some(key) = decrypted_key {
+            let client = self.create_user_signing_client(key)?;
+            client
+                .submit_order(order, Some(req_id))
+                .await
+                .map_err(|e| BotError::Trading(format!("submit_order: {e}")))?
+        } else {
+            let client = self.client.lock().await;
+            client
+                .submit_order(order, Some(req_id))
+                .await
+                .map_err(|e| BotError::Trading(format!("submit_order: {e}")))?
+        };
+
+        let side = if is_buy { "Buy" } else { "Sell" };
+        self.parse_order_result(report, side, &clean_qty, &clean_price, market, &coid)
+            .await
+    }
+
+    /// Cancel every resting order on `market` for the MM account.
+    pub async fn cancel_mm_market_orders(
+        &self,
+        account_id: &str,
+        decrypted_key: Option<&str>,
+        market: &str,
+    ) -> BotResult<CancelResult> {
+        if let Some(key) = decrypted_key {
+            self.cancel_user_all_orders(account_id, key, market).await
+        } else {
+            let req = CancelOrderRequest::builder()
+                .market(market)
+                .account(account_id)
+                .build()
+                .map_err(|e| BotError::Trading(format!("Build cancel: {e}")))?;
+            let req_id = Uuid::new_v4().to_string();
+            let client = self.client.lock().await;
+            let report = client
+                .cancel_order(req, Some(req_id))
+                .await
+                .map_err(|e| BotError::Trading(format!("cancel_order: {e}")))?;
+            drop(client);
+            Ok(self.parse_cancel_result(report))
+        }
+    }
+
+    /// Cancel one MM order by engine id.
+    pub async fn cancel_mm_order_by_id(
+        &self,
+        account_id: &str,
+        decrypted_key: Option<&str>,
+        market: &str,
+        order_id: u128,
+    ) -> BotResult<CancelResult> {
+        if let Some(key) = decrypted_key {
+            self.cancel_user_order_by_id(account_id, key, market, order_id)
+                .await
+        } else {
+            let req = CancelOrderRequest::builder()
+                .market(market)
+                .account(account_id)
+                .order_id(order_id)
+                .build()
+                .map_err(|e| BotError::Trading(format!("Build cancel: {e}")))?;
+            let req_id = Uuid::new_v4().to_string();
+            let client = self.client.lock().await;
+            let report = client
+                .cancel_order(req, Some(req_id))
+                .await
+                .map_err(|e| BotError::Trading(format!("cancel_order: {e}")))?;
+            drop(client);
+            Ok(self.parse_cancel_result(report))
+        }
     }
 
     pub async fn cancel_user_order_by_id(

@@ -3,20 +3,17 @@
 //! This module owns all `teloxide` types. `trading.rs` is never imported
 //! directly by handlers — all calls go through `TradingClient`.
 
+mod alerts_runner;
 mod commands;
 mod handlers;
-mod alerts_runner;
+pub mod mm;
 pub mod state;
 
 pub use state::BotState;
 
 use crate::{config::Config, trading::TradingHub};
 use teloxide::{
-    dispatching::UpdateFilterExt,
-    dptree,
-    prelude::*,
-    types::Message,
-    utils::command::BotCommands,
+    dispatching::UpdateFilterExt, dptree, prelude::*, types::Message, utils::command::BotCommands,
 };
 use tracing::info;
 
@@ -25,8 +22,22 @@ pub async fn run(cfg: Config, trading: TradingHub) -> anyhow::Result<()> {
     let bot = Bot::new(&cfg.telegram_token);
 
     // Register all commands with Telegram so they show in the menu
-    bot.set_my_commands(commands::Command::bot_commands())
-        .await?;
+    // Keep `/mm` off the public command list. The admin chat gets it separately
+    // when ADMIN_USER_ID is set; typed `/mm` is still parsed and then gated.
+    let public_commands: Vec<_> = commands::Command::bot_commands()
+        .into_iter()
+        .filter(|c| c.command != "mm")
+        .collect();
+    bot.set_my_commands(public_commands).await?;
+    if let Some(admin_id) = cfg.admin_user_id {
+        use teloxide::types::{BotCommandScope, ChatId, Recipient};
+        let _ = bot
+            .set_my_commands(commands::Command::bot_commands())
+            .scope(BotCommandScope::Chat {
+                chat_id: Recipient::Id(ChatId(admin_id as i64)),
+            })
+            .await;
+    }
 
     info!("Bot started — listening for commands");
 
@@ -68,10 +79,7 @@ pub async fn run(cfg: Config, trading: TradingHub) -> anyhow::Result<()> {
                 )
                 .branch(dptree::endpoint(handlers::handle_message)),
         )
-        .branch(
-            Update::filter_callback_query()
-                .endpoint(handlers::handle_callback),
-        );
+        .branch(Update::filter_callback_query().endpoint(handlers::handle_callback));
 
     Dispatcher::builder(bot, handler)
         .dependencies(dptree::deps![state])

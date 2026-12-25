@@ -1,14 +1,14 @@
 //! Shared application state passed to every handler via `dptree`.
 
-use std::{collections::HashMap, sync::Arc};
-use teloxide::types::ChatId;
-use tokio::sync::RwLock;
 use crate::{
     alerts::AlertStore,
     config::{Config, Network},
     trading::{TradingClient, TradingHub},
     users::{NetworkAccount, NetworkPrefStore, StoredUser, UserStore},
 };
+use std::{collections::HashMap, sync::Arc};
+use teloxide::types::ChatId;
+use tokio::sync::RwLock;
 
 pub const BTC_MARKET: &str = "0x03d9f492be9ec3289c0ecbd5b60e9df3c8c74bb5fd51f697a2b85f065f51a9d5";
 pub const ETH_MARKET: &str = "0xc677aafef3f33649973c8d86acb0f929f54fe1a6168b200399b9465d9e0fd00c";
@@ -65,6 +65,7 @@ pub struct BotState {
     pub alerts: Arc<AlertStore>,
     pub network_prefs: Arc<NetworkPrefStore>,
     sessions: RwLock<HashMap<ChatId, PendingTrade>>,
+    pub mm: crate::bot::mm::MmStore,
 }
 
 impl BotState {
@@ -82,6 +83,7 @@ impl BotState {
             alerts,
             network_prefs,
             sessions: RwLock::new(HashMap::new()),
+            mm: crate::bot::mm::MmStore::new(),
         }
     }
 
@@ -221,7 +223,10 @@ impl BotState {
                     return Some(def.clone());
                 }
             }
-            return client.get_cached_markets().first().map(|m| m.market_id.clone());
+            return client
+                .get_cached_markets()
+                .first()
+                .map(|m| m.market_id.clone());
         }
 
         client.resolve_market(trimmed)

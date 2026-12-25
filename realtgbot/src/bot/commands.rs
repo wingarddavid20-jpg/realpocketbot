@@ -32,9 +32,7 @@ pub enum Command {
     #[command(description = "Show total trading volume breakdown")]
     Volume,
 
-    #[command(
-        description = "Connect the wallet for the active network — /connect [key]"
-    )]
+    #[command(description = "Connect the wallet for the active network — /connect [key]")]
     Connect(String),
 
     #[command(description = "Disconnect only the active network wallet")]
@@ -60,4 +58,7 @@ pub enum Command {
 
     #[command(description = "Show or switch Mainnet / Testnet — /network [mainnet|testnet]")]
     Network(String),
+
+    #[command(description = "Admin market maker panel — /mm or /mm budget <usd>")]
+    Mm(String),
 }
