@@ -10,6 +10,7 @@ mod crypto;
 mod users;
 mod alerts;
 mod trading;
+mod mm;
 mod bot;
 
 use anyhow::Context;
