@@ -573,7 +573,7 @@ pub async fn handle_message(bot: Bot, msg: Message, state: Arc<BotState>) -> Res
         return Ok(());
     }
 
-    if super::mm::handle_custom_input(&bot, chat_id, user_id, &state, text).await? {
+    if super::mm::handle_custom_input(&bot, chat_id, user_id, &state, text, msg.id).await? {
         return Ok(());
     }
 
