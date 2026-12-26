@@ -22,11 +22,12 @@ use crate::{
     mm::{
         self, apply_budget, apply_safety_revert, build_quote_plan, circuit_breaker_tripped,
         cost_per_million, drawdown_triggered, evaluate_shield, format_all_settings,
-        format_session_runtime, format_signed_usd, is_mm_admin, min_notional_warning,
-        position_stop_triggered, queue_rejump_blocked, safety_revert_ready, session_runtime_ms,
-        should_recenter, should_replace_quote, signed_position_qty, stop_exit_price, MmParams,
-        PriceWindow, QuoteMode, QuoteOrder, QuotePlan, SessionFill, SessionFillAccumulator,
-        ShieldDecision, DEFAULT_MARKET, FAST_MOVE_COOLDOWN_S,
+        format_session_runtime, format_signed_usd, is_mm_admin, is_post_only_cross_error,
+        min_notional_warning, next_consecutive_mm_errors, position_stop_triggered,
+        queue_rejump_blocked, safety_revert_ready, session_runtime_ms, should_recenter,
+        should_replace_quote, signed_position_qty, stop_exit_price, MmParams, PriceWindow,
+        QuoteMode, QuoteOrder, QuotePlan, SessionFill, SessionFillAccumulator, ShieldDecision,
+        DEFAULT_MARKET, FAST_MOVE_COOLDOWN_S,
     },
     mm_feed::{binance_symbol_for_base, feed_http_client, fetch_binance_mid},
     trading::{MarketInfo, OpenLimitOrder, TradeHistoryRecord, TradingClient},
@@ -734,7 +735,9 @@ fn parse_budget_command(args: &str) -> Option<Result<f64, String>> {
     } else if let Some(value) = lower.strip_prefix("budget ") {
         value.trim()
     } else {
-        return Some(Err("Usage: `/mm` or `/mm budget 20`".into()));
+        return Some(Err(
+            "Usage: `/mm`, `/mm status`, `/mm stop`, or `/mm budget 20`".into(),
+        ));
     };
     if rest.is_empty() {
         return Some(Err("prompt-custom".into()));
@@ -774,6 +777,21 @@ pub async fn cmd_mm(
 ) -> ResponseResult<()> {
     if !require_admin(bot, chat_id, user_id, state).await {
         return Ok(());
+    }
+    let trimmed = args.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    if lower == "stop" {
+        if !state.mm.is_running().await {
+            bot.send_message(chat_id, "Market Maker is not currently running.")
+                .await?;
+            return Ok(());
+        }
+        stop_mm(bot, chat_id, user_id, state, "Stopped by admin.").await;
+        return Ok(());
+    }
+    if lower == "status" || (trimmed.is_empty() && state.mm.is_running().await) {
+        // Always send a fresh panel at the bottom and retarget live edits there.
+        return show_panel(bot, chat_id, None, user_id, state).await;
     }
     match parse_budget_command(args) {
         None => {
@@ -1146,6 +1164,39 @@ async fn start_mm(
     show_panel(bot, chat_id, message_id, user_id, state).await
 }
 
+fn markdown_safe(text: &str) -> String {
+    text.replace('_', "-")
+}
+
+pub fn format_active_mm_status_line(status: &MmStatus) -> String {
+    let state = if status.paused {
+        "⏸ PAUSED"
+    } else {
+        "🟢 RUNNING"
+    };
+    let market = if status.market_symbol.is_empty() {
+        "—".to_string()
+    } else {
+        markdown_safe(&status.market_symbol)
+    };
+    let runtime = session_runtime_line(status).unwrap_or_else(|| "—".into());
+    format!(
+        "🤖 Active MM: {state} · {market} · Vol ${} · Fills {} · {runtime}",
+        format_usd(status.session_volume),
+        status.fills,
+    )
+}
+
+pub async fn admin_active_mm_status_line(state: &BotState, user_id: u64) -> Option<String> {
+    if !is_mm_admin(state.config.admin_user_id, user_id) {
+        return None;
+    }
+    if !state.mm.is_running().await {
+        return None;
+    }
+    Some(format_active_mm_status_line(&state.mm.status().await))
+}
+
 fn session_runtime_line(status: &MmStatus) -> Option<String> {
     if status.started_at_ms <= 0 {
         return None;
@@ -1314,6 +1365,12 @@ fn mark_session_stopped(guard: &mut MmRuntime, reason: &str) {
 }
 
 async fn stop_mm(bot: &Bot, chat_id: ChatId, user_id: u64, state: &BotState, reason: &str) {
+    if !state.mm.is_running().await {
+        let _ = bot
+            .send_message(chat_id, "Market Maker is not currently running.")
+            .await;
+        return;
+    }
     snapshot_session_for_stop(state).await;
     let (stop_tx, network, account_id, user_key, market_id, recap) = {
         let mut guard = state.mm.inner.write().await;
@@ -1816,6 +1873,121 @@ fn matching_order<'a>(
     })
 }
 
+fn more_passive_quote_price(
+    is_buy: bool,
+    price: f64,
+    tick: f64,
+    decimals: usize,
+) -> Option<(String, f64)> {
+    if !(price > 0.0) {
+        return None;
+    }
+    let tick = if tick > 0.0 {
+        tick
+    } else {
+        10_f64.powi(-(decimals as i32)).max(1e-12)
+    };
+    if is_buy {
+        let next = price - tick;
+        if !(next > 0.0) {
+            return None;
+        }
+        let (price_str, passive) = mm::floor_price_to_tick(next, tick, decimals);
+        if passive > 0.0 && passive + 1e-12 < price {
+            Some((price_str, passive))
+        } else {
+            None
+        }
+    } else {
+        let (price_str, passive) = mm::ceil_price_to_tick(price + tick, tick, decimals);
+        if passive > price + 1e-12 {
+            Some((price_str, passive))
+        } else {
+            None
+        }
+    }
+}
+
+async fn place_post_only_quote(
+    trading: &TradingClient,
+    account_id: &str,
+    key: Option<&str>,
+    market_id: &str,
+    is_buy: bool,
+    target: &QuoteOrder,
+    tick: f64,
+    price_decimals: usize,
+) -> Result<(Option<String>, bool), String> {
+    let first = trading
+        .place_mm_limit_order(
+            account_id,
+            key,
+            market_id,
+            is_buy,
+            &target.qty_str,
+            &target.price_str,
+            target.reduce_only,
+        )
+        .await;
+    let first_err = match first {
+        Ok(res) if res.success => {
+            return Ok((
+                Some(format!("{} @ {}", target.qty_str, target.price_str)),
+                false,
+            ));
+        }
+        Ok(res) => res.error_msg.unwrap_or_else(|| "MM order rejected".into()),
+        Err(e) => e.to_string(),
+    };
+    if !is_post_only_cross_error(&first_err) {
+        return Err(first_err);
+    }
+
+    warn!(
+        error = %first_err,
+        side = if is_buy { "bid" } else { "ask" },
+        "MM post-only quote crossed the book; retrying one tick more passive"
+    );
+    let Some((retry_price_str, _)) =
+        more_passive_quote_price(is_buy, target.price, tick, price_decimals)
+    else {
+        return Ok((None, true));
+    };
+    let retry = trading
+        .place_mm_limit_order(
+            account_id,
+            key,
+            market_id,
+            is_buy,
+            &target.qty_str,
+            &retry_price_str,
+            target.reduce_only,
+        )
+        .await;
+    match retry {
+        Ok(res) if res.success => Ok((
+            Some(format!("{} @ {}", target.qty_str, retry_price_str)),
+            false,
+        )),
+        Ok(res) => {
+            let err = res.error_msg.unwrap_or_else(|| "MM order rejected".into());
+            if is_post_only_cross_error(&err) {
+                Ok((None, true))
+            } else {
+                Err(err)
+            }
+        }
+        Err(e) => {
+            let err = e.to_string();
+            if is_post_only_cross_error(&err) {
+                Ok((None, true))
+            } else {
+                Err(err)
+            }
+        }
+    }
+}
+
 async fn sync_side(
     trading: &TradingClient,
     account_id: &str,
@@ -1826,17 +1998,18 @@ async fn sync_side(
     resting: Option<&OpenLimitOrder>,
     tick: f64,
     lot: f64,
+    price_decimals: usize,
     allow_replace: bool,
-) -> Result<(Option<String>, bool), String> {
+) -> Result<(Option<String>, bool, bool), String> {
     match (target, resting) {
         (None, Some(resting)) => {
             trading
                 .cancel_mm_order_by_id(account_id, key, market_id, resting.order_id)
                 .await
                 .map_err(|e| e.to_string())?;
-            Ok((None, true))
+            Ok((None, true, false))
         }
-        (None, None) => Ok((None, false)),
+        (None, None) => Ok((None, false, false)),
         (Some(target), Some(resting))
             if !should_replace_quote(
                 resting.price,
@@ -1850,10 +2023,12 @@ async fn sync_side(
             Ok((
                 Some(format!("{} @ {}", target.qty_str, target.price_str)),
                 false,
+                false,
             ))
         }
         (Some(target), Some(_)) if !allow_replace => Ok((
             resting.map(|r| format!("{} @ {}", r.remaining_quantity.max(r.quantity), r.price)),
+            false,
             false,
         )),
         (Some(target), maybe_resting) => {
@@ -1863,25 +2038,18 @@ async fn sync_side(
                     .await
                     .map_err(|e| e.to_string())?;
             }
-            let res = trading
-                .place_mm_limit_order(
-                    account_id,
-                    key,
-                    market_id,
-                    is_buy,
-                    &target.qty_str,
-                    &target.price_str,
-                    target.reduce_only,
-                )
-                .await
-                .map_err(|e| e.to_string())?;
-            if !res.success {
-                return Err(res.error_msg.unwrap_or_else(|| "MM order rejected".into()));
-            }
-            Ok((
-                Some(format!("{} @ {}", target.qty_str, target.price_str)),
-                true,
-            ))
+            let (resting_label, crossed) = place_post_only_quote(
+                trading,
+                account_id,
+                key,
+                market_id,
+                is_buy,
+                target,
+                tick,
+                price_decimals,
+            )
+            .await?;
+            Ok((resting_label, true, crossed))
         }
     }
 }
@@ -2206,27 +2374,35 @@ async fn run_mm_loop(bot: Bot, state: Arc<BotState>, mut stop_rx: watch::Receive
                     }
                 }
                 Err(err) => {
-                    consecutive_errors = consecutive_errors.saturating_add(1);
-                    error!(error = %err, consecutive_errors, "MM tick failed");
-                    {
+                    if is_post_only_cross_error(&err) {
+                        warn!(error = %err, "MM post-only quote crossed the book; requoting");
                         let mut guard = state.mm.inner.write().await;
-                        guard.status.last_status = format!("Error: {err}");
-                    }
-                    if circuit_breaker_tripped(consecutive_errors) {
-                        halt_with_alert(
-                            &bot,
-                            &state,
-                            chat_id,
-                            network,
-                            &account_id,
-                            key,
-                            &params.market_id,
-                            &format!(
-                                "Circuit breaker: {consecutive_errors} consecutive exchange errors. Last error: {err}"
-                            ),
-                        )
-                        .await;
-                        break;
+                        if guard.status.running {
+                            guard.status.last_status = "Post-only crossed book — requoting".into();
+                        }
+                    } else {
+                        consecutive_errors = next_consecutive_mm_errors(consecutive_errors, &err);
+                        error!(error = %err, consecutive_errors, "MM tick failed");
+                        {
+                            let mut guard = state.mm.inner.write().await;
+                            guard.status.last_status = format!("Error: {err}");
+                        }
+                        if circuit_breaker_tripped(consecutive_errors) {
+                            halt_with_alert(
+                                &bot,
+                                &state,
+                                chat_id,
+                                network,
+                                &account_id,
+                                key,
+                                &params.market_id,
+                                &format!(
+                                    "Circuit breaker: {consecutive_errors} consecutive exchange errors. Last error: {err}"
+                                ),
+                            )
+                            .await;
+                            break;
+                        }
                     }
                 }
             }
@@ -2552,7 +2728,7 @@ async fn mm_tick(
         .unwrap_or(orders);
     let resting_bid = matching_order(&orders, &params.market_id, true);
 
-    let (bid, bid_replaced) = sync_side(
+    let (bid, bid_replaced, bid_crossed) = sync_side(
         trading,
         account_id,
         key,
@@ -2562,6 +2738,7 @@ async fn mm_tick(
         resting_bid,
         rules.tick(),
         rules.lot(),
+        rules.price_decimals,
         allow_replace,
     )
     .await?;
@@ -2570,7 +2747,7 @@ async fn mm_tick(
         .await
         .unwrap_or_default();
     let resting_ask = matching_order(&orders, &params.market_id, false);
-    let (ask, ask_replaced) = sync_side(
+    let (ask, ask_replaced, ask_crossed) = sync_side(
         trading,
         account_id,
         key,
@@ -2580,9 +2757,11 @@ async fn mm_tick(
         resting_ask,
         rules.tick(),
         rules.lot(),
+        rules.price_decimals,
         allow_replace,
     )
     .await?;
+    let post_only_requote = bid_crossed || ask_crossed;
 
     // Re-read the accumulator after quoting so fills that landed this tick count.
     let (session_volume, fills) = refresh_session_fills(
@@ -2656,7 +2835,9 @@ async fn mm_tick(
         QuoteMode::FlattenShort => "Flattening short inventory",
         QuoteMode::Paused => "Quotes paused",
     };
-    let last_status = if reverted_now && !safety_reverted {
+    let last_status = if post_only_requote {
+        "Post-only crossed book — requoting".into()
+    } else if reverted_now && !safety_reverted {
         "Safety revert: wider Auto quotes".into()
     } else {
         plan.warning.unwrap_or_else(|| mode_label.to_string())
@@ -2806,5 +2987,39 @@ mod tests {
         assert!(live_panel_refresh_due(13_000, 10_000, true));
         assert!(!live_panel_refresh_due(14_000, 10_000, false));
         assert!(live_panel_refresh_due(15_000, 10_000, false));
+    }
+
+    #[test]
+    fn active_mm_status_line_shows_running_or_paused_without_underscores() {
+        let mut live = stopped_status();
+        live.running = true;
+        live.paused = false;
+        live.stopped_at_ms = 0;
+        live.started_at_ms = chrono::Utc::now().timestamp_millis() - 12_000;
+        live.market_symbol = "BTC_USDT".into();
+        let running = format_active_mm_status_line(&live);
+        assert!(
+            running.starts_with("🤖 Active MM: 🟢 RUNNING · BTC-USDT"),
+            "{running}"
+        );
+        assert!(running.contains("Vol $12,345.67"), "{running}");
+        assert!(running.contains("Fills 80"), "{running}");
+        assert!(!running.contains('_'), "{running}");
+
+        live.paused = true;
+        let paused = format_active_mm_status_line(&live);
+        assert!(paused.contains("⏸ PAUSED"), "{paused}");
+        assert!(!paused.contains('_'), "{paused}");
+    }
+
+    #[test]
+    fn more_passive_retry_moves_bid_down_and_ask_up_one_tick() {
+        let (bid_str, bid) = more_passive_quote_price(true, 100_000.1, 0.1, 1).unwrap();
+        assert_eq!(bid_str, "100000.0");
+        assert!((bid - 100_000.0).abs() < 1e-9);
+
+        let (ask_str, ask) = more_passive_quote_price(false, 100_000.2, 0.1, 1).unwrap();
+        assert_eq!(ask_str, "100000.3");
+        assert!((ask - 100_000.3).abs() < 1e-9);
     }
 }

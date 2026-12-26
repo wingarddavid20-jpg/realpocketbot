@@ -1239,6 +1239,26 @@ pub fn circuit_breaker_tripped(consecutive_errors: u32) -> bool {
     consecutive_errors >= ERROR_CIRCUIT_LIMIT
 }
 
+/// True when the exchange rejected a post-only quote because the book moved
+/// through it. This is a normal requote signal, not a fatal exchange failure.
+pub fn is_post_only_cross_error(err: &str) -> bool {
+    let lower = err.to_ascii_lowercase();
+    lower.contains("postonlyorderwouldtrade")
+        || lower.contains("post_only")
+        || lower.contains("post-only")
+        || lower.contains("would trade")
+        || lower.contains("would match")
+}
+
+/// Advance the consecutive-error counter. Post-only book crosses do not count.
+pub fn next_consecutive_mm_errors(current: u32, err: &str) -> u32 {
+    if is_post_only_cross_error(err) {
+        current
+    } else {
+        current.saturating_add(1)
+    }
+}
+
 /// Signed base quantity: long positive, short negative.
 pub fn signed_position_qty(direction: &str, size: f64) -> f64 {
     if size <= 0.0 {
@@ -1597,6 +1617,33 @@ mod tests {
         assert!(!circuit_breaker_tripped(4));
         assert!(circuit_breaker_tripped(5));
         assert!(circuit_breaker_tripped(6));
+    }
+
+    #[test]
+    fn post_only_cross_error_matches_exchange_reject_and_skips_circuit() {
+        assert!(is_post_only_cross_error("PostOnlyOrderWouldTrade"));
+        assert!(is_post_only_cross_error(
+            "submit_order: PostOnlyOrderWouldTrade"
+        ));
+        assert!(is_post_only_cross_error("POSTONLYORDERWOULDTRADE"));
+        assert!(is_post_only_cross_error("post_only reject"));
+        assert!(is_post_only_cross_error("order would trade"));
+        assert!(is_post_only_cross_error("quote would match"));
+        assert!(!is_post_only_cross_error("InsufficientMargin"));
+        assert!(!is_post_only_cross_error("Could not read top of book"));
+
+        let mut consecutive = 0u32;
+        for _ in 0..8 {
+            consecutive = next_consecutive_mm_errors(consecutive, "PostOnlyOrderWouldTrade");
+        }
+        assert_eq!(consecutive, 0);
+        assert!(!circuit_breaker_tripped(consecutive));
+
+        consecutive = 0;
+        for _ in 0..5 {
+            consecutive = next_consecutive_mm_errors(consecutive, "indexer timeout");
+        }
+        assert!(circuit_breaker_tripped(consecutive));
     }
 
     #[test]
