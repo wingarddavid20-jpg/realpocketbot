@@ -1000,6 +1000,7 @@ pub fn position_stop_triggered(
 #[derive(Debug, Clone)]
 pub struct SessionFill {
     pub trade_id: String,
+    pub market_id: String,
     pub market_symbol: String,
     pub side: String,
     pub price: f64,
@@ -1060,8 +1061,22 @@ impl SessionFillAccumulator {
         market_symbol: &str,
         base_asset: &str,
     ) -> bool {
+        Self::fill_in_session_market(fill, started_at_ms, market_symbol, base_asset, "")
+    }
+
+    /// Same as [`fill_in_session`], also matching indexer `market_id` when present.
+    pub fn fill_in_session_market(
+        fill: &SessionFill,
+        started_at_ms: i64,
+        market_symbol: &str,
+        base_asset: &str,
+        market_id: &str,
+    ) -> bool {
         if fill.timestamp < started_at_ms {
             return false;
+        }
+        if !market_id.is_empty() && fill.market_id.eq_ignore_ascii_case(market_id) {
+            return true;
         }
         fill.market_symbol.eq_ignore_ascii_case(market_symbol)
             || fill
@@ -1089,6 +1104,27 @@ impl SessionFillAccumulator {
         true
     }
 
+    /// Record a fill, matching `market_id` in addition to symbol / base asset.
+    pub fn ingest_market(
+        &mut self,
+        fill: &SessionFill,
+        started_at_ms: i64,
+        market_symbol: &str,
+        base_asset: &str,
+        market_id: &str,
+    ) -> bool {
+        if !Self::fill_in_session_market(fill, started_at_ms, market_symbol, base_asset, market_id)
+        {
+            return false;
+        }
+        if !self.seen.insert(Self::dedup_key(fill)) {
+            return false;
+        }
+        self.volume += fill.notional;
+        self.fills = self.fills.saturating_add(1);
+        true
+    }
+
     /// Ingest one history window (typically the latest 50 indexer fills).
     pub fn ingest_window(
         &mut self,
@@ -1097,8 +1133,20 @@ impl SessionFillAccumulator {
         market_symbol: &str,
         base_asset: &str,
     ) {
+        self.ingest_window_market(fills, started_at_ms, market_symbol, base_asset, "");
+    }
+
+    /// Ingest one history window, matching fills by `market_id` as well as symbol.
+    pub fn ingest_window_market(
+        &mut self,
+        fills: &[SessionFill],
+        started_at_ms: i64,
+        market_symbol: &str,
+        base_asset: &str,
+        market_id: &str,
+    ) {
         for fill in fills {
-            self.ingest(fill, started_at_ms, market_symbol, base_asset);
+            self.ingest_market(fill, started_at_ms, market_symbol, base_asset, market_id);
         }
     }
 }
@@ -1794,6 +1842,7 @@ mod tests {
     fn session_fill(id: &str, ts: i64, notional: f64) -> SessionFill {
         SessionFill {
             trade_id: id.into(),
+            market_id: "0xbtc".into(),
             market_symbol: "BTC-USDT".into(),
             side: "buy".into(),
             price: 100_000.0,
@@ -1866,6 +1915,7 @@ mod tests {
 
         let other_market = SessionFill {
             trade_id: "eth1".into(),
+            market_id: "0xeth".into(),
             market_symbol: "ETH-USDT".into(),
             side: "buy".into(),
             price: 3_000.0,
@@ -1911,5 +1961,76 @@ mod tests {
         assert_eq!(format_session_runtime(754_000), "12m 34s");
         assert_eq!(format_signed_usd(1.5, "1.50"), "+$1.50");
         assert_eq!(format_signed_usd(-2.25, "2.25"), "-$2.25");
+    }
+
+    #[test]
+    fn parsed_real_fills_accumulate_into_session_volume() {
+        use crate::trading::parse_trade_history_fill;
+
+        let started = 1_735_000_000_000;
+        let full = serde_json::json!({
+            "trade_id": "fill-1",
+            "market_id": "0xbtc",
+            "direction": "buy",
+            "price": "100000",
+            "volume": "0.001",
+            "filled_value": "100",
+            "created_at_ms": started + 10
+        });
+        let compact = serde_json::json!({
+            "tid": "fill-2",
+            "m": "0xBTC",
+            "d": "sell",
+            "p": "100100",
+            "v": "0.001",
+            "fv": "100.1",
+            "ca_ms": started + 20
+        });
+        let stale = serde_json::json!({
+            "trade_id": "old",
+            "market_id": "0xbtc",
+            "direction": "buy",
+            "price": "100000",
+            "volume": "0.001",
+            "filled_value": "100",
+            "created_at_ms": started - 1
+        });
+        let missing_ts = serde_json::json!({
+            "trade_id": "no-ts",
+            "market_id": "0xbtc",
+            "direction": "buy",
+            "price": "100000",
+            "volume": "0.001",
+            "filled_value": "50"
+        });
+
+        let to_session = |rec: crate::trading::TradeHistoryRecord| SessionFill {
+            trade_id: rec.trade_id,
+            market_id: rec.market_id,
+            market_symbol: rec.market_symbol,
+            side: rec.side,
+            price: rec.price,
+            size: rec.size,
+            notional: rec.notional,
+            timestamp: rec.timestamp,
+        };
+
+        let window = vec![
+            to_session(parse_trade_history_fill(&full, "BTC")),
+            to_session(parse_trade_history_fill(&compact, "BTC")),
+            to_session(parse_trade_history_fill(&stale, "BTC")),
+            to_session(parse_trade_history_fill(&missing_ts, "BTC")),
+        ];
+        assert!(window[0].timestamp >= started);
+        assert_eq!(window[3].timestamp, 0);
+
+        let mut acc = SessionFillAccumulator::new();
+        acc.ingest_window_market(&window, started, "BTC-USDT", "BTC", "0xbtc");
+        assert_eq!(
+            acc.fills(),
+            2,
+            "only in-session fills with real timestamps count"
+        );
+        assert!((acc.volume() - 200.1).abs() < 1e-9);
     }
 }

@@ -1324,12 +1324,139 @@ pub struct OpenPosition {
 #[derive(Debug, Clone, Default)]
 pub struct TradeHistoryRecord {
     pub trade_id: String,
+    pub market_id: String,
     pub market_symbol: String,
     pub side: String,
     pub price: f64,
     pub size: f64,
     pub notional: f64,
     pub timestamp: i64,
+}
+
+fn json_stringish(value: &serde_json::Value) -> Option<String> {
+    if let Some(s) = value.as_str() {
+        let trimmed = s.trim();
+        if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed.to_string())
+        }
+    } else if value.is_number() {
+        Some(value.to_string())
+    } else {
+        None
+    }
+}
+
+fn json_field_string(data: &serde_json::Value, keys: &[&str]) -> Option<String> {
+    for key in keys {
+        if let Some(value) = data.get(*key) {
+            if let Some(s) = json_stringish(value) {
+                return Some(s);
+            }
+        }
+    }
+    None
+}
+
+fn json_field_f64_opt(data: &serde_json::Value, keys: &[&str]) -> Option<f64> {
+    for key in keys {
+        if let Some(value) = data.get(*key) {
+            if let Some(n) = json_f64(value) {
+                return Some(n);
+            }
+        }
+    }
+    None
+}
+
+/// Convert a numeric epoch to milliseconds. Values below 1e12 are treated as seconds.
+fn normalize_epoch_ms(raw: i64) -> i64 {
+    if raw > 0 && raw < 1_000_000_000_000 {
+        raw.saturating_mul(1000)
+    } else {
+        raw
+    }
+}
+
+fn json_timestamp_ms(value: &serde_json::Value) -> Option<i64> {
+    if let Some(n) = value.as_i64() {
+        return Some(normalize_epoch_ms(n));
+    }
+    if let Some(n) = value.as_u64() {
+        return Some(normalize_epoch_ms(n as i64));
+    }
+    if let Some(n) = value.as_f64() {
+        if n.is_finite() {
+            return Some(normalize_epoch_ms(n as i64));
+        }
+    }
+    if let Some(s) = value.as_str() {
+        let trimmed = s.trim();
+        if let Ok(n) = trimmed.parse::<i64>() {
+            return Some(normalize_epoch_ms(n));
+        }
+        if let Ok(n) = trimmed.parse::<f64>() {
+            if n.is_finite() {
+                return Some(normalize_epoch_ms(n as i64));
+            }
+        }
+        if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(trimmed) {
+            return Some(dt.timestamp_millis());
+        }
+    }
+    None
+}
+
+fn json_field_timestamp_ms(data: &serde_json::Value, keys: &[&str]) -> Option<i64> {
+    for key in keys {
+        if let Some(value) = data.get(*key) {
+            if let Some(ts) = json_timestamp_ms(value) {
+                if ts > 0 {
+                    return Some(ts);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Parse one Real.xyz indexer fill, accepting full field names and compact aliases.
+pub fn parse_trade_history_fill(
+    fill: &serde_json::Value,
+    market_symbol: impl Into<String>,
+) -> TradeHistoryRecord {
+    let trade_id = json_field_string(fill, &["trade_id", "tid", "id"]).unwrap_or_default();
+    let market_id = json_field_string(fill, &["market_id", "m"]).unwrap_or_default();
+    let side =
+        json_field_string(fill, &["direction", "d", "side"]).unwrap_or_else(|| "Trade".into());
+    let price = json_field_f64_opt(fill, &["price", "p"]).unwrap_or(0.0);
+    let size = json_field_f64_opt(fill, &["volume", "v", "size"]).unwrap_or(0.0);
+    let notional = json_field_f64_opt(fill, &["filled_value", "fv"]).unwrap_or(price * size);
+    let timestamp = json_field_timestamp_ms(
+        fill,
+        &[
+            "created_at_ms",
+            "ca_ms",
+            "created_at_epoch_ms",
+            "timestamp_ms",
+            "settled_at_ms",
+            "sl_ms",
+        ],
+    )
+    .or_else(|| fill.get("created_at").and_then(json_timestamp_ms))
+    .unwrap_or(0);
+
+    TradeHistoryRecord {
+        trade_id,
+        market_id,
+        market_symbol: market_symbol.into(),
+        side,
+        price,
+        size,
+        notional,
+        timestamp,
+    }
 }
 
 /// An open/unfilled limit order from the Real.xyz indexer.
@@ -2994,69 +3121,15 @@ impl TradingClient {
             .map_err(|e| BotError::Trading(format!("Failed to parse history: {e}")))?;
 
         let mut list = Vec::new();
-        if let Some(fills) = val.get("data").and_then(|d| d.as_array()) {
+        let fills = val
+            .get("data")
+            .and_then(|d| d.as_array())
+            .or_else(|| val.as_array());
+        if let Some(fills) = fills {
             for f in fills {
-                let trade_id = f
-                    .get("id")
-                    .or_else(|| f.get("trade_id"))
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .to_string();
-
-                let market_id = f.get("market_id").and_then(|v| v.as_str()).unwrap_or("");
-                let market_symbol = self.get_market_name(market_id);
-
-                let side = f
-                    .get("side")
-                    .or_else(|| f.get("direction"))
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("Trade")
-                    .to_string();
-
-                let price = f
-                    .get("price")
-                    .and_then(|v| v.as_str())
-                    .and_then(|s| s.parse::<f64>().ok())
-                    .unwrap_or(0.0);
-
-                let size = f
-                    .get("volume")
-                    .or_else(|| f.get("size"))
-                    .and_then(|v| v.as_str())
-                    .and_then(|s| s.parse::<f64>().ok())
-                    .unwrap_or(0.0);
-
-                let notional = if let Some(fv) = f
-                    .get("filled_value")
-                    .and_then(|v| v.as_str())
-                    .and_then(|s| s.parse::<f64>().ok())
-                {
-                    fv
-                } else {
-                    price * size
-                };
-
-                let timestamp = f
-                    .get("created_at_epoch_ms")
-                    .or_else(|| f.get("timestamp_ms"))
-                    .and_then(|v| v.as_i64())
-                    .or_else(|| {
-                        f.get("created_at")
-                            .and_then(|v| v.as_str())
-                            .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
-                            .map(|dt| dt.timestamp_millis())
-                    })
-                    .unwrap_or(0);
-
-                list.push(TradeHistoryRecord {
-                    trade_id,
-                    market_symbol,
-                    side,
-                    price,
-                    size,
-                    notional,
-                    timestamp,
-                });
+                let market_id = json_field_string(f, &["market_id", "m"]).unwrap_or_default();
+                let market_symbol = self.get_market_name(&market_id);
+                list.push(parse_trade_history_fill(f, market_symbol));
             }
         }
 
@@ -6192,5 +6265,92 @@ mod tests {
         assert_eq!(get_cached_market_decimals_on(Network::Testnet, "btc"), 4);
         assert_eq!(get_cached_market_decimals(main_btc), 4);
         assert_eq!(get_cached_market_decimals(&test_btc), 4);
+    }
+
+    #[test]
+    fn parses_real_fill_full_field_names_with_created_at_ms() {
+        let raw = r#"{
+            "trade_id": "fill-1",
+            "market_id": "0xbtcmarket",
+            "direction": "buy",
+            "price": "100000.5",
+            "volume": "0.002",
+            "filled_value": "200.001",
+            "created_at_ms": 1735000000123
+        }"#;
+        let fill: serde_json::Value = serde_json::from_str(raw).unwrap();
+        let rec = parse_trade_history_fill(&fill, "BTC");
+        assert_eq!(rec.trade_id, "fill-1");
+        assert_eq!(rec.market_id, "0xbtcmarket");
+        assert_eq!(rec.market_symbol, "BTC");
+        assert_eq!(rec.side, "buy");
+        assert!((rec.price - 100000.5).abs() < 1e-9);
+        assert!((rec.size - 0.002).abs() < 1e-12);
+        assert!((rec.notional - 200.001).abs() < 1e-9);
+        assert_eq!(rec.timestamp, 1_735_000_000_123);
+    }
+
+    #[test]
+    fn parses_real_fill_compact_aliases_and_numeric_json() {
+        let raw = r#"{
+            "tid": 99,
+            "m": "0xethmarket",
+            "d": "sell",
+            "p": 3200.25,
+            "v": 0.5,
+            "fv": 1600.125,
+            "ca_ms": "1735000000456"
+        }"#;
+        let fill: serde_json::Value = serde_json::from_str(raw).unwrap();
+        let rec = parse_trade_history_fill(&fill, "ETH");
+        assert_eq!(rec.trade_id, "99");
+        assert_eq!(rec.market_id, "0xethmarket");
+        assert_eq!(rec.side, "sell");
+        assert!((rec.price - 3200.25).abs() < 1e-9);
+        assert!((rec.size - 0.5).abs() < 1e-12);
+        assert!((rec.notional - 1600.125).abs() < 1e-9);
+        assert_eq!(rec.timestamp, 1_735_000_000_456);
+    }
+
+    #[test]
+    fn fill_timestamp_accepts_legacy_keys_seconds_and_rfc3339() {
+        let seconds = serde_json::json!({
+            "id": "s1",
+            "market_id": "m1",
+            "side": "buy",
+            "price": "10",
+            "size": "2",
+            "created_at_epoch_ms": 1_735_000_000
+        });
+        let rec = parse_trade_history_fill(&seconds, "BTC");
+        assert_eq!(rec.timestamp, 1_735_000_000_000);
+        assert!((rec.notional - 20.0).abs() < 1e-9);
+
+        let rfc = serde_json::json!({
+            "tid": "s2",
+            "m": "m1",
+            "d": "buy",
+            "p": "10",
+            "v": "1",
+            "created_at": "2024-12-24T00:00:00Z"
+        });
+        let rec = parse_trade_history_fill(&rfc, "BTC");
+        assert_eq!(
+            rec.timestamp,
+            chrono::DateTime::parse_from_rfc3339("2024-12-24T00:00:00Z")
+                .unwrap()
+                .timestamp_millis()
+        );
+
+        let settled = serde_json::json!({
+            "trade_id": "s3",
+            "market_id": "m1",
+            "direction": "sell",
+            "price": 11,
+            "volume": 1,
+            "sl_ms": 1_735_000_111_000u64
+        });
+        let rec = parse_trade_history_fill(&settled, "BTC");
+        assert_eq!(rec.timestamp, 1_735_000_111_000);
     }
 }
