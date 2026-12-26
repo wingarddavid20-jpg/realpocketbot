@@ -21,14 +21,15 @@ use crate::{
     config::Network,
     mm::{
         self, apply_budget, apply_safety_revert, build_quote_plan, circuit_breaker_tripped,
-        cost_per_million, drawdown_triggered, evaluate_shield, format_all_settings, is_mm_admin,
-        min_notional_warning, position_stop_triggered, queue_rejump_blocked, safety_revert_ready,
+        cost_per_million, drawdown_triggered, evaluate_shield, format_all_settings,
+        format_session_runtime, format_signed_usd, is_mm_admin, min_notional_warning,
+        position_stop_triggered, queue_rejump_blocked, safety_revert_ready, session_runtime_ms,
         should_recenter, should_replace_quote, signed_position_qty, stop_exit_price, MmParams,
-        PriceWindow, QuoteMode, QuoteOrder, QuotePlan, ShieldDecision, DEFAULT_MARKET,
-        FAST_MOVE_COOLDOWN_S,
+        PriceWindow, QuoteMode, QuoteOrder, QuotePlan, SessionFill, SessionFillAccumulator,
+        ShieldDecision, DEFAULT_MARKET, FAST_MOVE_COOLDOWN_S,
     },
     mm_feed::{binance_symbol_for_base, feed_http_client, fetch_binance_mid},
-    trading::{MarketInfo, OpenLimitOrder, TradingClient},
+    trading::{MarketInfo, OpenLimitOrder, TradeHistoryRecord, TradingClient},
 };
 
 const SHIELD_POLL_MS: u64 = 400;
@@ -75,6 +76,9 @@ pub struct MmStatus {
     pub last_status: String,
     pub feed_label: String,
     pub cost_per_m: Option<f64>,
+    pub started_at_ms: i64,
+    pub stopped_at_ms: i64,
+    pub market_symbol: String,
 }
 
 impl Default for MmStatus {
@@ -95,6 +99,9 @@ impl Default for MmStatus {
             last_status: "Stopped".into(),
             feed_label: "Real mid".into(),
             cost_per_m: None,
+            started_at_ms: 0,
+            stopped_at_ms: 0,
+            market_symbol: String::new(),
         }
     }
 }
@@ -118,6 +125,8 @@ struct MmRuntime {
     day_start_equity: f64,
     cost_alerted: bool,
     safety_reverted: bool,
+    fill_acc: SessionFillAccumulator,
+    stopped_at_ms: i64,
 }
 
 impl Default for MmRuntime {
@@ -141,6 +150,8 @@ impl Default for MmRuntime {
             day_start_equity: 0.0,
             cost_alerted: false,
             safety_reverted: false,
+            fill_acc: SessionFillAccumulator::new(),
+            stopped_at_ms: 0,
         }
     }
 }
@@ -340,6 +351,7 @@ fn format_panel(
         Some(v) => format!("${v:.2}"),
         None => "—".into(),
     };
+    let runtime = session_runtime_line(status).unwrap_or_else(|| "—".into());
     let mut text = format!(
         "🤖 *Market Maker*\n\
          {}\n\n\
@@ -354,6 +366,7 @@ fn format_panel(
          • Net Position: `{:.6}` (~${})\n\
          • Session Volume: *${}*\n\
          • Fills: *{}*\n\
+         • Runtime: *{}*\n\
          • Equity: *${}* → *${}* · Session PnL *${:.2}*\n\
          • Cost / $1M vol: *{}*\n\
          • Last: {}",
@@ -369,6 +382,7 @@ fn format_panel(
         format_usd(status.position_usd),
         format_usd(status.session_volume),
         status.fills,
+        runtime,
         format_usd(status.start_equity),
         format_usd(status.current_equity),
         pnl,
@@ -866,6 +880,8 @@ async fn start_mm(
         guard.day_start_equity = balance.total_equity;
         guard.cost_alerted = false;
         guard.safety_reverted = false;
+        guard.fill_acc.reset();
+        guard.stopped_at_ms = 0;
         guard.status = MmStatus {
             running: true,
             network: Some(network),
@@ -873,6 +889,9 @@ async fn start_mm(
             current_equity: balance.total_equity,
             last_status: format!("Starting Auto on {}", network.badge()),
             feed_label,
+            started_at_ms: guard.started_at_ms,
+            stopped_at_ms: 0,
+            market_symbol: market.symbol.clone(),
             ..MmStatus::default()
         };
         guard.status.start_equity = balance.total_equity;
@@ -906,21 +925,179 @@ async fn start_mm(
     show_panel(bot, chat_id, None, user_id, state).await
 }
 
+fn session_runtime_line(status: &MmStatus) -> Option<String> {
+    if status.started_at_ms <= 0 {
+        return None;
+    }
+    let ended = if status.running {
+        chrono::Utc::now().timestamp_millis()
+    } else if status.stopped_at_ms > 0 {
+        status.stopped_at_ms
+    } else {
+        return None;
+    };
+    Some(format_session_runtime(session_runtime_ms(
+        status.started_at_ms,
+        ended,
+    )))
+}
+
+fn format_stop_recap(reason: &str, status: &MmStatus, market_symbol: &str) -> String {
+    let badge = status
+        .network
+        .map(|n| n.badge())
+        .unwrap_or("unknown network");
+    let market = if !status.market_symbol.is_empty() {
+        status.market_symbol.as_str()
+    } else if !market_symbol.is_empty() {
+        market_symbol
+    } else {
+        "—"
+    };
+    let runtime = session_runtime_line(status).unwrap_or_else(|| "—".into());
+    let pnl = status.current_equity - status.start_equity;
+    let pnl_abs = format_usd(pnl.abs());
+    let cost = match status.cost_per_m {
+        Some(v) => format!("${v:.2}"),
+        None => "—".into(),
+    };
+    format!(
+        "🛑 Market Maker stopped.\n\n\
+         • Reason: {reason}\n\
+         • Network: {badge} · Market: {market}\n\
+         • Runtime: {runtime}\n\
+         • Session Volume: ${} · Fills: {}\n\
+         • Equity: ${} → ${} · Session PnL: {}\n\
+         • Cost / $1M vol: {cost}",
+        format_usd(status.session_volume),
+        status.fills,
+        format_usd(status.start_equity),
+        format_usd(status.current_equity),
+        format_signed_usd(pnl, &pnl_abs),
+    )
+}
+
+fn trade_to_session_fill(fill: &TradeHistoryRecord) -> SessionFill {
+    SessionFill {
+        trade_id: fill.trade_id.clone(),
+        market_symbol: fill.market_symbol.clone(),
+        side: fill.side.clone(),
+        price: fill.price,
+        size: fill.size,
+        notional: fill.notional,
+        timestamp: fill.timestamp,
+    }
+}
+
+async fn refresh_session_fills(
+    state: &BotState,
+    trading: &TradingClient,
+    account_id: &str,
+    indexer_id: Option<&str>,
+    started_at_ms: i64,
+    market_symbol: &str,
+    base_asset: &str,
+) -> (f64, u64) {
+    if account_id.is_empty() {
+        let guard = state.mm.inner.read().await;
+        return (guard.fill_acc.volume(), guard.fill_acc.fills());
+    }
+    let history = trading
+        .get_user_trade_history(account_id, indexer_id, 50)
+        .await
+        .unwrap_or_default();
+    let window: Vec<SessionFill> = history.iter().map(trade_to_session_fill).collect();
+    let mut guard = state.mm.inner.write().await;
+    guard
+        .fill_acc
+        .ingest_window(&window, started_at_ms, market_symbol, base_asset);
+    let volume = guard.fill_acc.volume();
+    let fills = guard.fill_acc.fills();
+    guard.status.session_volume = volume;
+    guard.status.fills = fills;
+    (volume, fills)
+}
+
+async fn snapshot_session_for_stop(state: &BotState) {
+    let snapshot = {
+        let guard = state.mm.inner.read().await;
+        (
+            guard.status.network,
+            guard.account_id.clone(),
+            guard.indexer_id.clone(),
+            guard.started_at_ms,
+            guard.params.market_symbol.clone(),
+            guard.params.short_name.clone(),
+            guard.params.market_id.clone(),
+        )
+    };
+    let (network, account_id, indexer_id, started_at_ms, market_symbol, short_name, market_id) =
+        snapshot;
+    let Some(network) = network else { return };
+    if started_at_ms <= 0 {
+        return;
+    }
+    let trading = state.client(network);
+    let base_asset = trading
+        .market_info(&market_id)
+        .map(|m| m.base_asset)
+        .unwrap_or_else(|| short_name.to_ascii_uppercase());
+    let _ = refresh_session_fills(
+        state,
+        trading,
+        &account_id,
+        indexer_id.as_deref(),
+        started_at_ms,
+        &market_symbol,
+        &base_asset,
+    )
+    .await;
+    if let Ok(balance) = trading
+        .get_user_balance(&account_id, indexer_id.as_deref())
+        .await
+    {
+        let mut guard = state.mm.inner.write().await;
+        guard.status.current_equity = balance.total_equity;
+        let pnl = guard.status.current_equity - guard.status.start_equity;
+        guard.status.cost_per_m = mm::cost_per_million(pnl, guard.status.session_volume);
+    }
+}
+
+fn mark_session_stopped(guard: &mut MmRuntime, reason: &str) {
+    let now = chrono::Utc::now().timestamp_millis();
+    guard.status.running = false;
+    guard.status.paused = false;
+    guard.status.pause_reason.clear();
+    guard.status.last_status = reason.to_string();
+    guard.status.bid = None;
+    guard.status.ask = None;
+    guard.stopped_at_ms = now;
+    guard.status.stopped_at_ms = now;
+    guard.status.session_volume = guard.fill_acc.volume();
+    guard.status.fills = guard.fill_acc.fills();
+    if guard.status.started_at_ms <= 0 {
+        guard.status.started_at_ms = guard.started_at_ms;
+    }
+    if guard.status.market_symbol.is_empty() {
+        guard.status.market_symbol = guard.params.market_symbol.clone();
+    }
+    let pnl = guard.status.current_equity - guard.status.start_equity;
+    guard.status.cost_per_m = mm::cost_per_million(pnl, guard.status.session_volume);
+}
+
 async fn stop_mm(bot: &Bot, chat_id: ChatId, user_id: u64, state: &BotState, reason: &str) {
-    let (stop_tx, network, account_id, user_key, market_id) = {
+    snapshot_session_for_stop(state).await;
+    let (stop_tx, network, account_id, user_key, market_id, recap) = {
         let mut guard = state.mm.inner.write().await;
         let stop_tx = guard.stop_tx.take();
         let network = guard.status.network;
         let account_id = guard.account_id.clone();
         let user_key = guard.user_key.clone();
         let market_id = guard.params.market_id.clone();
-        guard.status.running = false;
-        guard.status.paused = false;
-        guard.status.pause_reason.clear();
-        guard.status.last_status = reason.to_string();
-        guard.status.bid = None;
-        guard.status.ask = None;
-        (stop_tx, network, account_id, user_key, market_id)
+        let market_symbol = guard.params.market_symbol.clone();
+        mark_session_stopped(&mut guard, reason);
+        let recap = format_stop_recap(reason, &guard.status, &market_symbol);
+        (stop_tx, network, account_id, user_key, market_id, recap)
     };
     if let Some(tx) = stop_tx {
         let _ = tx.send(true);
@@ -937,9 +1114,7 @@ async fn stop_mm(bot: &Bot, chat_id: ChatId, user_id: u64, state: &BotState, rea
             }
         }
     }
-    let _ = bot
-        .send_message(chat_id, format!("🛑 Market Maker stopped. {reason}"))
-        .await;
+    let _ = bot.send_message(chat_id, recap).await;
     let _ = show_panel(bot, chat_id, None, user_id, state).await;
 }
 
@@ -1457,26 +1632,20 @@ async fn halt_with_alert(
     market_id: &str,
     reason: &str,
 ) {
-    {
+    snapshot_session_for_stop(state).await;
+    let recap = {
         let mut guard = state.mm.inner.write().await;
-        guard.status.running = false;
-        guard.status.paused = false;
-        guard.status.last_status = reason.to_string();
-        guard.status.bid = None;
-        guard.status.ask = None;
+        let market_symbol = guard.params.market_symbol.clone();
+        mark_session_stopped(&mut guard, reason);
         guard.stop_tx = None;
-    }
+        format_stop_recap(reason, &guard.status, &market_symbol)
+    };
     let _ = state
         .client(network)
         .cancel_mm_market_orders(account_id, key, market_id)
         .await;
-    let _ = bot
-        .send_message(
-            chat_id,
-            format!("🚨 *MM auto-halt on {}*\n\n{reason}", network.badge()),
-        )
-        .parse_mode(ParseMode::Markdown)
-        .await;
+    // Plain text: recap fields can include symbols; legacy Markdown is unused here.
+    let _ = bot.send_message(chat_id, recap).await;
 }
 
 async fn poll_reference(
@@ -1629,6 +1798,16 @@ async fn run_mm_loop(bot: Bot, state: Arc<BotState>, mut stop_rx: watch::Receive
                         }
                     }
                     if let Some(reason) = update.halt_reason.clone() {
+                        {
+                            let mut guard = state.mm.inner.write().await;
+                            guard.status.position_qty = update.position_qty;
+                            guard.status.position_usd = update.position_usd;
+                            guard.status.session_volume = update.session_volume;
+                            guard.status.fills = update.fills;
+                            guard.status.current_equity = update.current_equity;
+                            guard.status.cost_per_m = update.cost_per_m;
+                            guard.status.last_status = update.last_status;
+                        }
                         halt_with_alert(
                             &bot,
                             &state,
@@ -1787,14 +1966,27 @@ async fn mm_tick(
     };
     let _ = utc_day;
 
+    let (session_volume, fills) = refresh_session_fills(
+        state,
+        trading,
+        account_id,
+        indexer_id,
+        started_at_ms,
+        &params.market_symbol,
+        &market.base_asset,
+    )
+    .await;
+    let session_pnl = balance.total_equity - start_equity;
+    let cost_m = cost_per_million(session_pnl, session_volume);
+
     if drawdown_triggered(start_equity, balance.total_equity, effective.max_loss_usd) {
         return Ok(TickUpdate {
             bid: None,
             ask: None,
             position_qty: 0.0,
             position_usd: 0.0,
-            session_volume: 0.0,
-            fills: 0,
+            session_volume,
+            fills,
             current_equity: balance.total_equity,
             last_status: "Session drawdown stop".into(),
             halt_reason: Some(format!(
@@ -1803,7 +1995,7 @@ async fn mm_tick(
             )),
             paused: false,
             pause_reason: String::new(),
-            cost_per_m: None,
+            cost_per_m: cost_m,
             cost_alert: None,
             replaced: false,
             safety_reverted,
@@ -1815,8 +2007,8 @@ async fn mm_tick(
             ask: None,
             position_qty: 0.0,
             position_usd: 0.0,
-            session_volume: 0.0,
-            fills: 0,
+            session_volume,
+            fills,
             current_equity: balance.total_equity,
             last_status: "Daily drawdown stop".into(),
             halt_reason: Some(format!(
@@ -1825,7 +2017,7 @@ async fn mm_tick(
             )),
             paused: false,
             pause_reason: String::new(),
-            cost_per_m: None,
+            cost_per_m: cost_m,
             cost_alert: None,
             replaced: false,
             safety_reverted,
@@ -1895,8 +2087,8 @@ async fn mm_tick(
             ask: None,
             position_qty: signed_qty,
             position_usd: signed_qty.abs() * mark,
-            session_volume: 0.0,
-            fills: 0,
+            session_volume,
+            fills,
             current_equity: balance.total_equity,
             last_status: format!(
                 "Stop-loss exit: position moved {:.1} bps against entry",
@@ -1905,7 +2097,7 @@ async fn mm_tick(
             halt_reason: None,
             paused: true,
             pause_reason: "stop-loss exit".into(),
-            cost_per_m: None,
+            cost_per_m: cost_m,
             cost_alert: None,
             replaced: true,
             safety_reverted,
@@ -2022,22 +2214,17 @@ async fn mm_tick(
     )
     .await?;
 
-    let history = trading
-        .get_user_trade_history(account_id, indexer_id, 50)
-        .await
-        .unwrap_or_default();
-    let session_fills: Vec<_> = history
-        .iter()
-        .filter(|f| {
-            f.timestamp >= started_at_ms
-                && (f.market_symbol.eq_ignore_ascii_case(&params.market_symbol)
-                    || f.market_symbol
-                        .to_uppercase()
-                        .starts_with(&market.base_asset.to_uppercase()))
-        })
-        .collect();
-    let session_volume = session_fills.iter().map(|f| f.notional).sum::<f64>();
-    let fills = session_fills.len() as u64;
+    // Re-read the accumulator after quoting so fills that landed this tick count.
+    let (session_volume, fills) = refresh_session_fills(
+        state,
+        trading,
+        account_id,
+        indexer_id,
+        started_at_ms,
+        &params.market_symbol,
+        &market.base_asset,
+    )
+    .await;
     let session_pnl = balance.total_equity - start_equity;
     let cost_m = cost_per_million(session_pnl, session_volume);
 
@@ -2121,4 +2308,79 @@ async fn mm_tick(
         replaced: bid_replaced || ask_replaced || force,
         safety_reverted: reverted_now,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::Network;
+
+    fn stopped_status() -> MmStatus {
+        MmStatus {
+            running: false,
+            network: Some(Network::Testnet),
+            session_volume: 12_345.67,
+            fills: 80,
+            start_equity: 20.0,
+            current_equity: 18.5,
+            cost_per_m: Some(121.5),
+            started_at_ms: 1_000,
+            stopped_at_ms: 1_000 + 12 * 60_000 + 34_000,
+            market_symbol: "BTC-USDT".into(),
+            last_status: "Stopped by admin.".into(),
+            ..MmStatus::default()
+        }
+    }
+
+    #[test]
+    fn panel_shows_runtime_for_live_and_last_session() {
+        let params = MmParams::auto_defaults();
+        let mut live = stopped_status();
+        live.running = true;
+        live.stopped_at_ms = 0;
+        live.started_at_ms = chrono::Utc::now().timestamp_millis() - 5_000;
+        let live_panel = format_panel(Network::Testnet, &params, &live, None);
+        assert!(live_panel.contains("• Runtime: *"), "{live_panel}");
+        assert!(!live_panel.contains("• Runtime: *—*"), "{live_panel}");
+
+        let stopped_panel = format_panel(Network::Testnet, &params, &stopped_status(), None);
+        assert!(
+            stopped_panel.contains("• Runtime: *12m 34s*"),
+            "{stopped_panel}"
+        );
+        assert!(stopped_panel.contains("• Fills: *80*"), "{stopped_panel}");
+        assert!(
+            stopped_panel.contains("• Session Volume: *$12,345.67*"),
+            "{stopped_panel}"
+        );
+    }
+
+    #[test]
+    fn stop_recap_lists_reason_runtime_volume_equity_and_cost() {
+        let recap = format_stop_recap(
+            "Session turnover cap hit: $50000.00 of $50000.00.",
+            &stopped_status(),
+            "BTC-USDT",
+        );
+        assert!(recap.starts_with("🛑 Market Maker stopped."), "{recap}");
+        assert!(
+            recap.contains("• Reason: Session turnover cap hit"),
+            "{recap}"
+        );
+        assert!(
+            recap.contains("• Network: 🧪 TESTNET · Market: BTC-USDT"),
+            "{recap}"
+        );
+        assert!(recap.contains("• Runtime: 12m 34s"), "{recap}");
+        assert!(
+            recap.contains("• Session Volume: $12,345.67 · Fills: 80"),
+            "{recap}"
+        );
+        assert!(
+            recap.contains("• Equity: $20.00 → $18.50 · Session PnL: -$1.50"),
+            "{recap}"
+        );
+        assert!(recap.contains("• Cost / $1M vol: $121.50"), "{recap}");
+        assert!(!recap.contains('_'), "{recap}");
+    }
 }

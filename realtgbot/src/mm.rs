@@ -5,7 +5,7 @@
 //! stop-loss triggers, cost/M, and admin gating without talking to Telegram
 //! or the matching engine.
 
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 
 use crate::config::Network;
 
@@ -995,6 +995,147 @@ pub fn position_stop_triggered(
     adverse_bps + 1e-12 >= stop_bps
 }
 
+/// One fill considered for session volume. Independent of the indexer record type
+/// so unit tests can feed overlapping 50-item windows without a live client.
+#[derive(Debug, Clone)]
+pub struct SessionFill {
+    pub trade_id: String,
+    pub market_symbol: String,
+    pub side: String,
+    pub price: f64,
+    pub size: f64,
+    pub notional: f64,
+    pub timestamp: i64,
+}
+
+/// In-memory per-session fill set. Survives the indexer's 50-item history cap
+/// by remembering every fill seen since the session started.
+#[derive(Debug, Clone, Default)]
+pub struct SessionFillAccumulator {
+    seen: HashSet<String>,
+    volume: f64,
+    fills: u64,
+}
+
+impl SessionFillAccumulator {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn reset(&mut self) {
+        self.seen.clear();
+        self.volume = 0.0;
+        self.fills = 0;
+    }
+
+    pub fn volume(&self) -> f64 {
+        self.volume
+    }
+
+    pub fn fills(&self) -> u64 {
+        self.fills
+    }
+
+    /// Dedup key: `trade_id` when present, otherwise a composite of the fill.
+    pub fn dedup_key(fill: &SessionFill) -> String {
+        let trade_id = fill.trade_id.trim();
+        if !trade_id.is_empty() {
+            format!("id:{trade_id}")
+        } else {
+            format!(
+                "k:{}|{}|{}|{}|{}",
+                fill.timestamp,
+                fill.market_symbol.to_ascii_uppercase(),
+                fill.side.to_ascii_lowercase(),
+                fill.price.to_bits(),
+                fill.size.to_bits()
+            )
+        }
+    }
+
+    /// True when the fill belongs to this MM session's market and start time.
+    pub fn fill_in_session(
+        fill: &SessionFill,
+        started_at_ms: i64,
+        market_symbol: &str,
+        base_asset: &str,
+    ) -> bool {
+        if fill.timestamp < started_at_ms {
+            return false;
+        }
+        fill.market_symbol.eq_ignore_ascii_case(market_symbol)
+            || fill
+                .market_symbol
+                .to_uppercase()
+                .starts_with(&base_asset.to_uppercase())
+    }
+
+    /// Record a fill if it is new to this session. Returns true when counted.
+    pub fn ingest(
+        &mut self,
+        fill: &SessionFill,
+        started_at_ms: i64,
+        market_symbol: &str,
+        base_asset: &str,
+    ) -> bool {
+        if !Self::fill_in_session(fill, started_at_ms, market_symbol, base_asset) {
+            return false;
+        }
+        if !self.seen.insert(Self::dedup_key(fill)) {
+            return false;
+        }
+        self.volume += fill.notional;
+        self.fills = self.fills.saturating_add(1);
+        true
+    }
+
+    /// Ingest one history window (typically the latest 50 indexer fills).
+    pub fn ingest_window(
+        &mut self,
+        fills: &[SessionFill],
+        started_at_ms: i64,
+        market_symbol: &str,
+        base_asset: &str,
+    ) {
+        for fill in fills {
+            self.ingest(fill, started_at_ms, market_symbol, base_asset);
+        }
+    }
+}
+
+/// Elapsed session time from start to `ended_at_ms` (now, or the stop instant).
+pub fn session_runtime_ms(started_at_ms: i64, ended_at_ms: i64) -> i64 {
+    if started_at_ms <= 0 {
+        0
+    } else {
+        (ended_at_ms - started_at_ms).max(0)
+    }
+}
+
+/// Compact runtime: `12s`, `12m 34s`, or `1h 05m`.
+pub fn format_session_runtime(duration_ms: i64) -> String {
+    let total_s = (duration_ms.max(0) / 1000) as u64;
+    let hours = total_s / 3600;
+    let minutes = (total_s % 3600) / 60;
+    let seconds = total_s % 60;
+    if hours > 0 {
+        format!("{hours}h {minutes:02}m")
+    } else if minutes > 0 {
+        format!("{minutes}m {seconds:02}s")
+    } else {
+        format!("{seconds}s")
+    }
+}
+
+/// Signed session PnL for the stop recap: `+$1.23` or `-$1.23`.
+pub fn format_signed_usd(pnl: f64, usd: &str) -> String {
+    if pnl >= 0.0 {
+        format!("+${usd}")
+    } else {
+        format!("-${usd}")
+    }
+}
+
 /// Session cost per $1M volume. Positive means the session paid to generate volume.
 pub fn cost_per_million(session_pnl: f64, session_volume: f64) -> Option<f64> {
     if !(session_volume > 0.0) {
@@ -1648,5 +1789,127 @@ mod tests {
         assert!((p.budget_usd - 200.0).abs() < 1e-9);
         assert!((p.entry_edge_bps - DEFAULT_ENTRY_EDGE_BPS).abs() < 1e-9);
         assert!((p.order_size_usd - 100.0).abs() < 1e-9);
+    }
+
+    fn session_fill(id: &str, ts: i64, notional: f64) -> SessionFill {
+        SessionFill {
+            trade_id: id.into(),
+            market_symbol: "BTC-USDT".into(),
+            side: "buy".into(),
+            price: 100_000.0,
+            size: notional / 100_000.0,
+            notional,
+            timestamp: ts,
+        }
+    }
+
+    #[test]
+    fn session_fill_accumulator_keeps_volume_past_fifty_fills_across_overlapping_ticks() {
+        let started = 1_000;
+        let all: Vec<SessionFill> = (0..80)
+            .map(|i| session_fill(&format!("t{i}"), started + i as i64, 10.0))
+            .collect();
+        let mut acc = SessionFillAccumulator::new();
+
+        // Tick 1: indexer returns the first 50 fills.
+        acc.ingest_window(&all[0..50], started, "BTC-USDT", "BTC");
+        assert_eq!(acc.fills(), 50);
+        assert!((acc.volume() - 500.0).abs() < 1e-9);
+
+        // Tick 2: overlapping window of the latest 50 (fills 20..70).
+        acc.ingest_window(&all[20..70], started, "BTC-USDT", "BTC");
+        assert_eq!(
+            acc.fills(),
+            70,
+            "older fills must not drop after the 50-cap"
+        );
+        assert!((acc.volume() - 700.0).abs() < 1e-9);
+
+        // Tick 3: latest 50 again (fills 30..80), still overlapping.
+        acc.ingest_window(&all[30..80], started, "BTC-USDT", "BTC");
+        assert_eq!(acc.fills(), 80);
+        assert!((acc.volume() - 800.0).abs() < 1e-9);
+
+        // Same window again, plus duplicate trade_ids inside the slice.
+        let mut dup_window = all[30..80].to_vec();
+        dup_window.push(all[30].clone());
+        dup_window.push(all[79].clone());
+        acc.ingest_window(&dup_window, started, "BTC-USDT", "BTC");
+        assert_eq!(acc.fills(), 80, "duplicate trade_ids must not double-count");
+        assert!((acc.volume() - 800.0).abs() < 1e-9);
+
+        // A 50-item slice alone would undercount this session.
+        let slice_volume: f64 = all[30..80].iter().map(|f| f.notional).sum();
+        assert!((slice_volume - 500.0).abs() < 1e-9);
+        assert!(acc.volume() > slice_volume);
+    }
+
+    #[test]
+    fn empty_trade_id_dedups_on_composite_key_and_reset_clears_session() {
+        let started = 5_000;
+        let mut acc = SessionFillAccumulator::new();
+        let mut a = session_fill("", started + 10, 25.0);
+        a.side = "sell".into();
+        let mut b = a.clone();
+        acc.ingest(&a, started, "BTC-USDT", "BTC");
+        acc.ingest(&b, started, "BTC-USDT", "BTC");
+        assert_eq!(acc.fills(), 1);
+        assert!((acc.volume() - 25.0).abs() < 1e-9);
+
+        b.timestamp += 1;
+        acc.ingest(&b, started, "BTC-USDT", "BTC");
+        assert_eq!(acc.fills(), 2);
+
+        let pre_session = session_fill("old", started - 1, 99.0);
+        acc.ingest(&pre_session, started, "BTC-USDT", "BTC");
+        assert_eq!(acc.fills(), 2);
+
+        let other_market = SessionFill {
+            trade_id: "eth1".into(),
+            market_symbol: "ETH-USDT".into(),
+            side: "buy".into(),
+            price: 3_000.0,
+            size: 0.01,
+            notional: 30.0,
+            timestamp: started + 20,
+        };
+        acc.ingest(&other_market, started, "BTC-USDT", "BTC");
+        assert_eq!(acc.fills(), 2);
+
+        acc.reset();
+        assert_eq!(acc.fills(), 0);
+        assert!((acc.volume() - 0.0).abs() < 1e-9);
+        acc.ingest(&a, started, "BTC-USDT", "BTC");
+        assert_eq!(acc.fills(), 1);
+    }
+
+    #[test]
+    fn accumulated_volume_feeds_cost_per_million_after_fifty_fills() {
+        let started = 1_000;
+        let all: Vec<SessionFill> = (0..80)
+            .map(|i| session_fill(&format!("t{i}"), started + i as i64, 12_500.0))
+            .collect();
+        let mut acc = SessionFillAccumulator::new();
+        acc.ingest_window(&all[0..50], started, "BTC-USDT", "BTC");
+        acc.ingest_window(&all[30..80], started, "BTC-USDT", "BTC");
+        assert_eq!(acc.fills(), 80);
+        assert!((acc.volume() - 1_000_000.0).abs() < 1e-6);
+        let cost = cost_per_million(-4.0, acc.volume()).unwrap();
+        assert!((cost - 4.0).abs() < 1e-9);
+        // The last 50-item slice is only $625k, which would inflate cost/M.
+        let slice_volume: f64 = all[30..80].iter().map(|f| f.notional).sum();
+        let slice_cost = cost_per_million(-4.0, slice_volume).unwrap();
+        assert!(slice_cost > cost);
+    }
+
+    #[test]
+    fn session_runtime_formats_minutes_and_hours() {
+        assert_eq!(format_session_runtime(12_000), "12s");
+        assert_eq!(format_session_runtime(12 * 60_000 + 34_000), "12m 34s");
+        assert_eq!(format_session_runtime(60 * 60_000 + 5 * 60_000), "1h 05m");
+        assert_eq!(session_runtime_ms(1_000, 1_000 + 754_000), 754_000);
+        assert_eq!(format_session_runtime(754_000), "12m 34s");
+        assert_eq!(format_signed_usd(1.5, "1.50"), "+$1.50");
+        assert_eq!(format_signed_usd(-2.25, "2.25"), "-$2.25");
     }
 }
