@@ -39,10 +39,27 @@ fn network_toggle_row(network: Network) -> Vec<InlineKeyboardButton> {
     ]
 }
 
+fn mm_menu_row(show_mm: bool, mm_running: bool) -> Option<Vec<InlineKeyboardButton>> {
+    if !show_mm {
+        None
+    } else if mm_running {
+        Some(vec![
+            InlineKeyboardButton::callback("🟢 Active Market Maker", "mm:panel"),
+            InlineKeyboardButton::callback("🛑 Stop MM", "mm:stop"),
+        ])
+    } else {
+        Some(vec![InlineKeyboardButton::callback(
+            "🤖 Market Maker",
+            "mm:panel",
+        )])
+    }
+}
+
 pub fn main_menu_keyboard(
     is_connected: bool,
     network: Network,
     show_mm: bool,
+    mm_running: bool,
 ) -> InlineKeyboardMarkup {
     if is_connected {
         let mut rows = vec![
@@ -67,11 +84,8 @@ pub fn main_menu_keyboard(
                 ),
             ],
         ];
-        if show_mm {
-            rows.push(vec![InlineKeyboardButton::callback(
-                "🤖 Market Maker",
-                "mm:panel",
-            )]);
+        if let Some(row) = mm_menu_row(show_mm, mm_running) {
+            rows.push(row);
         }
         InlineKeyboardMarkup::new(rows)
     } else {
@@ -86,11 +100,8 @@ pub fn main_menu_keyboard(
                 InlineKeyboardButton::callback("🔔 Alerts", "menu:alerts"),
             ],
         ];
-        if show_mm {
-            rows.push(vec![InlineKeyboardButton::callback(
-                "🤖 Market Maker",
-                "mm:panel",
-            )]);
+        if let Some(row) = mm_menu_row(show_mm, mm_running) {
+            rows.push(row);
         }
         InlineKeyboardMarkup::new(rows)
     }
@@ -370,10 +381,13 @@ async fn menu_keyboard_for(
     user_id: u64,
     is_connected: bool,
 ) -> InlineKeyboardMarkup {
+    let show_mm = crate::mm::is_mm_admin(state.config.admin_user_id, user_id);
+    let mm_running = show_mm && state.mm.is_running().await;
     main_menu_keyboard(
         is_connected,
         user_network(state, user_id).await,
-        crate::mm::is_mm_admin(state.config.admin_user_id, user_id),
+        show_mm,
+        mm_running,
     )
 }
 
@@ -909,6 +923,19 @@ pub async fn handle_callback(
             data,
         ))
         .await?;
+        if data == "mm:stop" {
+            let panel_id = state.mm.panel_message_id().await;
+            if panel_id != Some(message_id) {
+                Box::pin(show_main_menu(
+                    &bot,
+                    chat_id,
+                    Some(message_id),
+                    user_id,
+                    &state,
+                ))
+                .await?;
+            }
+        }
     }
 
     Ok(())
@@ -965,15 +992,19 @@ async fn show_main_menu(
         ),
     };
 
-    let text = format!(
+    let mut text = format!(
         "💼 *Pocket Real*\n\
          _Fast & Secure Perp Trading on Real.xyz_\n\n\
          Network: *{}*\n\
-         {}\n\n\
-         Select an option below:",
+         {}",
         network.badge(),
         status_line
     );
+    if let Some(mm_line) = super::mm::admin_active_mm_status_line(state, user_id).await {
+        text.push_str("\n\n");
+        text.push_str(&mm_line);
+    }
+    text.push_str("\n\nSelect an option below:");
     edit_or_send(
         bot,
         chat_id,
@@ -3502,7 +3533,15 @@ async fn cmd_help(
         conn_status
     );
     let msg = if crate::mm::is_mm_admin(state.config.admin_user_id, user_id) {
-        format!("{msg}\n         • `/mm` — Admin Market Maker panel\n         • `/mm budget 20` — Set MM budget and auto-scale size, inventory, and loss limits")
+        let mut admin = format!(
+            "{msg}\n         • `/mm` — Admin Market Maker panel\n         • `/mm status` — Fresh live MM panel at the bottom of the chat\n         • `/mm stop` — Stop MM, cancel orders, and post the session recap\n         • `/mm budget 20` — Set MM budget and auto-scale size, inventory, and loss limits"
+        );
+        if let Some(mm_line) = super::mm::admin_active_mm_status_line(state, user_id).await {
+            admin.push_str(&format!(
+                "\n\n{mm_line}\nUse `/mm` for the live panel or `/mm stop` to stop."
+            ));
+        }
+        admin
     } else {
         msg
     };
@@ -4454,4 +4493,56 @@ pub(crate) async fn send_typing(bot: &Bot, chat_id: ChatId) {
     let _ = bot
         .send_chat_action(chat_id, teloxide::types::ChatAction::Typing)
         .await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use teloxide::types::InlineKeyboardButtonKind;
+
+    fn keyboard_labels(markup: &InlineKeyboardMarkup) -> Vec<String> {
+        markup
+            .inline_keyboard
+            .iter()
+            .flatten()
+            .map(|btn| btn.text.clone())
+            .collect()
+    }
+
+    fn keyboard_callbacks(markup: &InlineKeyboardMarkup) -> Vec<String> {
+        markup
+            .inline_keyboard
+            .iter()
+            .flatten()
+            .filter_map(|btn| match &btn.kind {
+                InlineKeyboardButtonKind::CallbackData(data) => Some(data.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn admin_main_menu_shows_stop_controls_only_while_mm_is_running() {
+        let idle = main_menu_keyboard(true, Network::Testnet, true, false);
+        let idle_labels = keyboard_labels(&idle);
+        assert!(idle_labels.iter().any(|l| l == "🤖 Market Maker"));
+        assert!(!idle_labels.iter().any(|l| l.contains("Stop MM")));
+        assert!(!idle_labels
+            .iter()
+            .any(|l| l.contains("Active Market Maker")));
+
+        let running = main_menu_keyboard(true, Network::Testnet, true, true);
+        let running_labels = keyboard_labels(&running);
+        let running_callbacks = keyboard_callbacks(&running);
+        assert!(running_labels.iter().any(|l| l == "🟢 Active Market Maker"));
+        assert!(running_labels.iter().any(|l| l == "🛑 Stop MM"));
+        assert!(!running_labels.iter().any(|l| l == "🤖 Market Maker"));
+        assert!(running_callbacks.iter().any(|c| c == "mm:panel"));
+        assert!(running_callbacks.iter().any(|c| c == "mm:stop"));
+
+        let hidden = main_menu_keyboard(true, Network::Testnet, false, true);
+        let hidden_labels = keyboard_labels(&hidden);
+        assert!(!hidden_labels.iter().any(|l| l.contains("Market Maker")));
+        assert!(!hidden_labels.iter().any(|l| l.contains("Stop MM")));
+    }
 }
